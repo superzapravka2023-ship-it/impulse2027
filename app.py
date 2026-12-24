@@ -1,0 +1,176 @@
+"""Telegram reader + separate control bot + single-owner Bybit DEMO engine."""
+import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,urllib.parse
+from pathlib import Path
+from bybit import Bybit
+from engine import Engine
+from state import Store
+from strategy import SOURCE,COOLDOWN_SECONDS
+
+LOG=logging.getLogger('impulse')
+logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
+logging.getLogger('telethon').setLevel(logging.WARNING)
+MENU={'keyboard':[['▶️ Старт','⏸ Пауза'],['💰 Баланс','📂 Позиции'],['📊 Статистика','📡 Сигналы']],'resize_keyboard':True,'is_persistent':True}
+stop=threading.Event()
+class Config:
+    def __init__(self):
+        names=['BYBIT_API_KEY','BYBIT_API_SECRET','TELEGRAM_BOT_TOKEN','TELEGRAM_ADMIN_ID','TG_API_ID','TG_API_HASH','TG_STRING_SESSION']
+        for n in names:
+            v=os.getenv(n,'').strip()
+            if not v or v.startswith('YOUR_'):raise RuntimeError('Не задана переменная '+n)
+            setattr(self,n,v)
+        self.admin=int(self.TELEGRAM_ADMIN_ID)
+        self.api_id=int(self.TG_API_ID)
+        if self.admin<=0 or self.api_id<=0:raise RuntimeError('Нужны числовые положительные ID пользователя и приложения')
+        self.directory=os.getenv('DATA_DIR','/data')
+        if os.getenv('RAILWAY_PROJECT_ID') and os.getenv('RAILWAY_VOLUME_MOUNT_PATH')!=self.directory:
+            raise RuntimeError('Подключите Railway Volume к /data (DATA_DIR)')
+        if os.getenv('BYBIT_MODE','DEMO').upper()!='DEMO':raise RuntimeError('Разрешён только режим DEMO')
+        self.max_age=float(os.getenv('MAX_SIGNAL_AGE_SECONDS','12'))
+        if not 2<=self.max_age<=60:raise RuntimeError('MAX_SIGNAL_AGE_SECONDS: 2–60')
+
+class TG:
+    def __init__(self,token,admin,outgoing,incoming):
+        self.token=token;self.admin=admin;self.outgoing=outgoing;self.incoming=incoming
+    def api(self,method,body,timeout=15):
+        req=urllib.request.Request('https://api.telegram.org/bot'+self.token+'/'+method,
+                data=json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+        try:
+            with urllib.request.urlopen(req,timeout=timeout) as f:r=json.load(f)
+        except Exception as e:raise RuntimeError('Telegram transport: '+type(e).__name__) from None
+        if not r.get('ok'):raise RuntimeError('Telegram Bot API error '+str(r.get('error_code','?')))
+        return r['result']
+    def send(self,text):
+        self.api('sendMessage',{'chat_id':self.admin,'text':str(text)[:4000],'reply_markup':MENU,'link_preview_options':{'is_disabled':True}})
+    def notify_loop(self):
+        while not stop.is_set() or not self.outgoing.empty():
+            try:text=self.outgoing.get(timeout=.5)
+            except queue.Empty:continue
+            try:self.send(text)
+            except Exception as e:LOG.warning('Notification not delivered: %s',str(e))
+    def command_loop(self):
+        # Secure control bot: only the owner's own private DM, not channel or bot ID.
+        offset=None
+        try:
+            result=self.api('getUpdates',{'offset':-1,'timeout':0,'allowed_updates':['message']})
+            if result:offset=result[-1]['update_id']+1
+        except Exception as e:LOG.warning('Bot startup: %s',e)
+        start_at=time.time()
+        while not stop.is_set():
+            try:
+                req={'timeout':15,'allowed_updates':['message']}
+                if offset is not None:req['offset']=offset
+                for upd in self.api('getUpdates',req,timeout=23):
+                    offset=upd['update_id']+1;m=upd.get('message') or {}
+                    sender=m.get('from',{});chat=m.get('chat',{})
+                    if sender.get('id')!=self.admin or chat.get('type')!='private' or chat.get('id')!=self.admin:continue
+                    if int(m.get('date',0))<start_at-2:continue
+                    text=m.get('text','')
+                    if text:self.incoming.put(('command',text))
+            except Exception as e:
+                LOG.warning('Bot polling: %s',e);stop.wait(3)
+
+async def channel_listener(config,incoming):
+    from telethon import TelegramClient,events
+    from telethon.sessions import StringSession
+    from telethon.tl.types import Channel
+    while not stop.is_set():
+        client=None
+        try:
+            client=TelegramClient(StringSession(config.TG_STRING_SESSION),config.api_id,config.TG_API_HASH,
+                                  auto_reconnect=True,connection_retries=3,request_retries=2,catch_up=False,sequential_updates=True)
+            await client.connect()
+            if not await client.is_user_authorized():raise RuntimeError('TG_STRING_SESSION недействительна; создайте заново')
+            me=await client.get_me()
+            if me.bot:raise RuntimeError('Нужна личная Telegram-сессия, не bot token')
+            entity=await client.get_entity(SOURCE)
+            if not isinstance(entity,Channel) or entity.username.lower()!=SOURCE.lower() or not entity.broadcast:
+                raise RuntimeError('Источник не является ожидаемым публичным каналом')
+            if getattr(entity,'left',False):raise RuntimeError('Подпишитесь на канал @'+SOURCE+' в личном Telegram')
+            # Seed 15-minute history without allowing trades; buffer any new events during warm-up.
+            buffer=[];initializing=True
+            async def handler(event):
+                value=(event.id,event.date.timestamp(),event.raw_text)
+                if initializing:buffer.append(value)
+                else:incoming.put(('message',*value,False))
+            client.add_event_handler(handler,events.NewMessage(chats=entity))
+            recent=[];now=time.time()
+            async for msg in client.iter_messages(entity,limit=2000):
+                if msg.date.timestamp()<now-COOLDOWN_SECONDS-60:break
+                recent.append((msg.id,msg.date.timestamp(),msg.raw_text))
+            # Don't trade historic messages, including anything arriving before ready.
+            for val in sorted(recent+buffer,key=lambda x:x[0]):
+                incoming.put(('message',*val,True))
+            initializing=False
+            incoming.put(('live',True));LOG.info('Subscribed to @%s (read-only)',SOURCE)
+            while client.is_connected() and not stop.is_set():
+                await asyncio.sleep(.5)
+            if not stop.is_set():raise RuntimeError('Telegram reader disconnected')
+        except Exception as e:
+            # Never print session, token, phone or raw exception strings from Telethon.
+            LOG.warning('Telegram reader unavailable (%s). Check the session and subscription.',type(e).__name__)
+            incoming.put(('live',False))
+            for _ in range(10):
+                if stop.is_set():break
+                await asyncio.sleep(.5)
+        finally:
+            incoming.put(('live',False))
+            if client is not None:
+                try:await client.disconnect()
+                except Exception:pass
+
+def reader_thread(c,q):
+    try:asyncio.run(channel_listener(c,q))
+    except Exception as e:LOG.error('Reader ended: %s',type(e).__name__);q.put(('live',False))
+
+def run():
+    c=Config();store=Store(c.directory,c.BYBIT_API_KEY);api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET)
+    incoming=queue.Queue();outgoing=queue.Queue()
+    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age)
+    for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
+        threading.Thread(target=f,args=args,daemon=True).start()
+    try:
+        engine.boot()
+        LOG.info('DEMO account verified; stored enabled=%s',store.data['enabled'])
+        outgoing.put('🤖 Impulse DEMO подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
+    except Exception as e:
+        engine.stop('Настройка Bybit: '+str(e))
+    next_tick=0;last_err=0
+    try:
+        while not stop.is_set():
+            try:evt=incoming.get(timeout=.15)
+            except queue.Empty:evt=None
+            try:
+                if evt:
+                    if evt[0]=='message':engine.handle_message(*evt[1:4],warm=evt[4])
+                    elif evt[0]=='live':
+                        old=engine.live_ok
+                        engine.set_live(evt[1])
+                        if old!=evt[1]:
+                            outgoing.put(('📡 Канал подключён. ' if evt[1] else '⚠️ Связь с каналом потеряна; входы блокируются. ')+
+                                         ('Новые входы разрешены.' if evt[1] and store.data['enabled'] and engine.ready else 'Текущие тейки обслуживаются.'))
+                    elif evt[0]=='command':
+                        outgoing.put(engine.command(evt[1]))
+                if time.monotonic()>=next_tick:
+                    if engine.ready or store.data['trade']:
+                        engine.tick()
+                    next_tick=time.monotonic()+1.0
+            except Exception as e:
+                # Keep previous exchange resting orders intact. Transport issues pause new entries
+                # until a successful refresh and manual start.
+                if time.time()-last_err>60:
+                    engine.warn('mainloop',f'Ошибка API/сверки: {e}; новый вход будет проверен заново.',60);last_err=time.time()
+                engine.ready=False
+                next_tick=time.monotonic()+2
+                # A successful read-only boot recovers transport unless an unresolved stop exists.
+                if not engine.last_error:
+                    try:engine.boot()
+                    except Exception:pass
+    finally:
+        engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
+
+if __name__=='__main__':
+    signal.signal(signal.SIGTERM,lambda *_:stop.set())
+    signal.signal(signal.SIGINT,lambda *_:stop.set())
+    try:run()
+    except Exception as e:
+        LOG.error('Startup failed: %s',str(e));sys.exit(1)

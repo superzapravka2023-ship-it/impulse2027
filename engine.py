@@ -1,0 +1,342 @@
+"""Single-owner execution engine: persisted reservations, exchange reconciliation, DEMO only."""
+import time,logging
+from strategy import *
+from bybit import ApiError
+
+LOG=logging.getLogger('impulse')
+TERMINAL={'Filled','Cancelled','Rejected','Deactivated','PartiallyFilledCanceled'}
+LIQUIDATION={'BustTrade','AdlTrade','Delivery','Settle'}
+class Engine:
+    def __init__(self,api,store,notify,max_age=12):
+        self.api=api;self.store=store;self.s=store.data;self.notify=notify
+        self.max_age=max_age;self.ready=False;self.last_error='';self.live_ok=False
+        self.funding_at=0;self.last_sync=0;self.last_positions=[];self.last_orders=[]
+        self.last_warn={}
+    def save(self):self.store.save()
+    def push(self,msg):
+        LOG.info('%s',msg)
+        try:self.notify(msg)
+        except Exception:LOG.warning('Notification queue failed')
+    def warn(self,key,msg,interval=120):
+        if time.time()-self.last_warn.get(key,0)>=interval:
+            self.last_warn[key]=time.time();self.push('⚠️ '+msg)
+    def stop(self,reason):
+        self.s['enabled']=False;self.ready=False;self.last_error=reason;self.save()
+        self.warn('stop:'+reason,reason)
+    def boot(self):
+        a=self.api.account()
+        if a.get('marginMode')!='ISOLATED_MARGIN':
+            raise RuntimeError('В Bybit DEMO включите Isolated Margin, не Cross/Portfolio')
+        # Must use a dedicated demo UTA, one-way mode, no manual positions/orders.
+        if not self.refresh():
+            raise RuntimeError(self.last_error or 'Не удалось сверить аккаунт')
+        self.ready=True;self.last_error=''
+        self.save()
+    def refresh(self):
+        p=self.api.positions();o=self.api.orders()
+        self.last_positions=p;self.last_orders=o
+        self.last_sync=time.time()
+        known=set(self.s['trade'])
+        if any(x['symbol'] not in known or int(x.get('positionIdx',0))!=0 for x in p):
+            self.stop('Обнаружена сторонняя или hedge-позиция. Бот не будет ею управлять.')
+            return False
+        if any(not self.owned_order(x) for x in o):
+            self.stop('Обнаружен сторонний ордер. Используйте выделенный DEMO-аккаунт.')
+            return False
+        return True
+    def owned_order(self,o):
+        t=self.s['trade'].get(o.get('symbol'))
+        return t is not None and (o.get('orderLinkId') or '') in t['links']
+    def set_live(self,value):
+        self.live_ok=value
+    def handle_message(self,message_id,epoch,text,warm=False):
+        # Telegram message IDs in the configured channel are monotonically increasing.
+        if message_id<=self.s['last_message']:return
+        self.s['last_message']=message_id
+        for sig in parse(text,epoch,message_id):
+            self.s['signals']+=0 if warm else 1
+            prev=self.s['cooldown'].get(sig.symbol)
+            # Every alert (including red/green repeated dots and rejected trades) updates cooldown.
+            self.s['cooldown'][sig.symbol]=max(epoch,prev or 0)
+            self.save() # reserve message before any side effect
+            if warm or not signal_fresh(sig,prev,time.time(),self.max_age):
+                if not warm:self.s['skipped']+=1
+                continue
+            if not (self.s['enabled'] and self.live_ok and self.ready):
+                self.s['skipped']+=1;continue
+            try:self.enter(sig)
+            except Exception as e:
+                self.s['skipped']+=1
+                self.warn('entry:'+sig.symbol,f'{sig.symbol}: вход пропущен или не подтверждён ({e}).')
+        cutoff=time.time()-7*86400
+        self.s['cooldown']={k:v for k,v in self.s['cooldown'].items() if v>cutoff}
+        self.save()
+    def enter(self,sig):
+        if sig.symbol in self.s['trade'] or len(self.s['trade'])>=MAX_POSITIONS:
+            self.s['skipped']+=1;return
+        if not self.refresh():return
+        if len(self.last_positions)>=MAX_POSITIONS:
+            self.s['skipped']+=1;return
+        if not self.s['enabled'] or not self.live_ok:return
+        ins=self.api.instrument(sig.symbol)
+        if not ins or ins.get('status')!='Trading' or ins.get('contractType')!='LinearPerpetual' or ins.get('settleCoin')!='USDT':
+            raise ValueError('Не USDT perpetual в Trading')
+        if ins.get('isPreListing') or str(ins.get('innovation','0'))=='1':
+            raise ValueError('Pre-market / Innovation исключены')
+        maker,taker,verified=self.api.fee(sig.symbol)
+        if verified and (maker>D('.0002') or taker>D('.00055')):
+            raise ValueError('Комиссия выше стандартной, исключён')
+        if maker<ZERO:maker=ZERO
+        qdata=ins['lotSizeFilter'];tick=dec(ins['priceFilter']['tickSize'])
+        step=dec(qdata['qtyStep'])
+        quote=self.api.ticker(sig.symbol)
+        bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
+        if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
+        if (ask-bid)/((ask+bid)/2)>D('.0015'):
+            raise ValueError('Спред >0,15%')
+        p=ask if sig.side=='Buy' else bid
+        qty=qty_for(NOTIONAL,p,step,qdata['minOrderQty'],qdata.get('minNotionalValue','0'),qdata.get('maxMktOrderQty','0'))
+        self.api.leverage(sig.symbol)
+        if time.time()-sig.epoch>self.max_age:
+            raise ValueError('Сигнал устарел при подготовке')
+        # Persist reservation prior to sending, with deterministic exchange id.
+        base=link_id(sig);link=base+'e'
+        t=dict(symbol=sig.symbol,side=sig.side,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
+             entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
+             minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
+             maxlimit=str(qdata.get('maxOrderQty','0')),maker=str(maker),fee_verified=verified,
+             executions={},funding={},exec_until=0,avg_link=None,avg_state='none',avg_notified=False,
+             tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
+             target=None,manual_warning=False)
+        self.s['trade'][sig.symbol]=t;self.save()
+        try:
+            self.api.create(sig.symbol,sig.side,fmt(qty),link)
+            t['entry_state']='submitted';self.save()
+        except ApiError as e:
+            if e.code in (10001,110007,110012,110017,110021,110032,110044,110045,110051,110052,110053,110054,110055,110056,110057,110058,110059,110060,110089,110090):
+                # Explicit definitive rejection; there was no order creation.
+                self.s['trade'].pop(sig.symbol,None);self.save();raise
+            self.stop(f'{sig.symbol}: ответ на вход неопределён; сверка по orderLinkId')
+        except Exception:
+            self.stop(f'{sig.symbol}: связь потеряна при входе; сверка по orderLinkId')
+    def sync_funding(self,force=False):
+        if not self.s['trade']:return
+        now=int(time.time()*1000)
+        if not force and now-self.funding_at<5000:return
+        low=min(max(t['entered_ms'],t.get('fund_until',0)-120000) for t in self.s['trade'].values())
+        rows=self.api.funding(low,now)
+        for t in self.s['trade'].values():
+            for r in rows:
+                if r.get('symbol')==t['symbol'] and int(r.get('transactionTime',0))>=t['entered_ms'] and r.get('id'):
+                    t['funding'][r['id']]=r
+            t['fund_until']=now
+        self.funding_at=now;self.save()
+    def sync_exec(self,t,force=False):
+        now=int(time.time()*1000)
+        if not force and now-t['exec_until']<4500:return
+        since=max(t['entered_ms'],t['exec_until']-120000)
+        for e in self.api.executions(t['symbol'],since,now):
+            if not e.get('execId') or int(e.get('execTime',0))<t['entered_ms']:continue
+            if e.get('execType') in ('Funding','MovePosition',''):continue
+            if e.get('orderLinkId') in t['links'] or e.get('execType') in LIQUIDATION:
+                t['executions'][e['execId']]=e
+            elif dec(e.get('execQty'))>0:
+                self.stop(f"{t['symbol']}: обнаружено ручное исполнение; проверьте позицию.")
+                # Record it for accurate reconciliation of the dedicated account; never open from it.
+                t['executions'][e['execId']]=e
+        t['exec_until']=now;self.save()
+    def cancel(self,t,link):
+        if link:self.api.cancel(t['symbol'],link)
+    def place_tp(self,t,q,p):
+        t['tp_seq']+=1;link=t['base']+'t'+str(t['tp_seq'])
+        t['links'].append(link);t['tp_links'].append(link)
+        t['tp_state']='intent';t['tp_intent_at']=time.time();t['target']=fmt(p)
+        self.save()
+        try:
+            self.api.create(t['symbol'],'Sell' if t['side']=='Buy' else 'Buy',fmt(q),link,fmt(p),True)
+            t['tp_state']='submitted';self.save()
+        except Exception:
+            # On uncertain result, don't create a second order until known terminal.
+            self.warn('tp:'+t['symbol'],f"{t['symbol']}: тейк не подтверждён, выполняется сверка.")
+    def place_average(self,t,bid,ask):
+        if t['avg_state']!='none' or not t['initial']:return
+        p=average_price(t['initial'],t['side'],t['tick'])
+        if p<=0 or (t['side']=='Buy' and p>=ask) or (t['side']=='Sell' and p<=bid):
+            t['avg_state']='skipped';self.save();return
+        try:q=qty_for(NOTIONAL,p,t['qty_step'],t['minqty'],t['minnotional'],t['maxlimit'])
+        except ValueError:
+            t['avg_state']='skipped';self.save();return
+        link=t['base']+'a'
+        t['avg_link']=link;t['links'].append(link);t['avg_state']='intent';self.save()
+        try:
+            self.api.create(t['symbol'],t['side'],fmt(q),link,fmt(p),False)
+            t['avg_state']='submitted';self.save()
+        except Exception:
+            # Never re-submit an average; a timed-out acceptance could already exist.
+            self.warn('avg:'+t['symbol'],f"{t['symbol']}: усреднение не подтверждено; повторный ордер запрещён.")
+    def manage(self,t,pos,orders):
+        sym=t['symbol'];q=dec(pos.get('size')) if pos else ZERO
+        # Refresh fills when position changes or a pending order exists.
+        current_q=dec(t.get('last_q','0'))
+        self.sync_exec(t,force=(q!=current_q or not t['open_notified']))
+        ex=list(t['executions'].values())
+        actual,cash,fees,funding=ledger(ex,t['funding'].values())
+        t['last_q']=fmt(q);t['cash']=fmt(cash);t['fees']=fmt(fees);t['funding_net']=fmt(funding)
+        entry_fills=[x for x in ex if x.get('orderLinkId')==t['entry']]
+        avg_fills=[x for x in ex if t['avg_link'] and x.get('orderLinkId')==t['avg_link']]
+        if avg_fills and not t['avg_notified']:
+            t['avg_notified']=True;self.save()
+            self.push(f"➕ DEMO | {sym}: усреднение исполнено (частично или полностью). Пересчитываю тейк.")
+        entry_live=next((x for x in orders if x.get('orderLinkId')==t['entry']),None)
+        if not t['initial'] and entry_fills and not entry_live:
+            eq=sum((dec(x['execQty']) for x in entry_fills),ZERO)
+            if eq>0:t['initial']=fmt(sum((dec(x['execQty'])*dec(x['execPrice']) for x in entry_fills),ZERO)/eq)
+        if not self.s['enabled'] and t.get('avg_link'):
+            for o in orders:
+                if o.get('orderLinkId')==t['avg_link']:
+                    self.cancel(t,t['avg_link']);t['avg_state']='paused';self.save()
+        if q==0:
+            # Cancel resting add first: never leave an orphan add when a position is flat.
+            exits=[o for o in orders if o.get('orderLinkId')!=t['entry']]
+            if exits:
+                for o in exits:self.cancel(t,o['orderLinkId'])
+                t['settle_since']=0;self.save();return
+            if entry_live:return
+            if not entry_fills:
+                order=self.api.order(sym,t['entry'])
+                if order and order.get('orderStatus') in TERMINAL and dec(order.get('cumExecQty'))==0:
+                    self.s['trade'].pop(sym,None);self.save();self.push(f'ℹ️ {sym}: вход не исполнен.');return
+                if time.time()*1000-t['entry_sent_ms']>20000:
+                    self.stop(f'{sym}: вход не подтверждён; слот сохранён, проверьте историю Bybit.')
+                return
+            # Wait until fill history reflects flat position. Late average race is reconciled next tick.
+            if actual!=0:return
+            if not t['settle_since']:
+                t['settle_since']=time.time();self.save();return
+            if time.time()-t['settle_since']<8:return
+            # Verify every intent, including an average which may have been accepted asynchronously.
+            for link in t['links']:
+                if link==t['entry']:continue
+                order=self.api.order(sym,link)
+                if order and order.get('orderStatus') not in TERMINAL:
+                    self.cancel(t,link);t['settle_since']=0;self.save();return
+                if not order and link==t.get('avg_link') and t['avg_state'] in ('intent','submitted'):
+                    self.stop(f'{sym}: статус усреднения неизвестен; слот сохранён.')
+                    return
+            self.sync_funding(force=True)
+            _,cash,fees,funding=ledger(list(t['executions'].values()),t['funding'].values())
+            result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
+                        averaged=bool(avg_fills),closed_at=time.time(),signal_id=t['signal_id'])
+            self.s['closed'].append(result)
+            self.s['trade'].pop(sym,None);self.save()
+            icon='✅' if cash>0 else '🔻'
+            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nЧистый PnL: {cash:+.4f} USDT\nКомиссии: {fees:.4f} | Funding: {funding:+.4f}")
+            return
+        t['settle_since']=0
+        if pos.get('side')!=t['side'] or int(pos.get('positionIdx',0))!=0:
+            self.stop(f'{sym}: направление/режим не совпадает с сохранённой сделкой.');return
+        if pos.get('leverage') not in ('','5','5.0',5,None):
+            self.stop(f'{sym}: плечо отличается от ×5, проверьте вручную.')
+        if actual != (q if t['side']=='Buy' else -q):
+            self.warn('ledger:'+sym,f'{sym}: сверяю исполнение с фактической позицией, тейк не будет дублироваться.',60)
+            return
+        if not t['open_notified']:
+            if not t['fee_verified']:self.warn('fee:'+sym,f'{sym}: тариф maker не подтверждён API DEMO, расчёт по 0,02%; фактические комиссии будут в статистике.')
+            t['open_notified']=True;t['entry_state']='filled';self.save()
+            self.push(f"🟢 DEMO | Открыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nФакт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT | ×5\nСигнал: https://t.me/{SOURCE}/{t['signal_id']}")
+        if avg_fills:
+            maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
+            if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
+        target=exit_price(q,t['side'],cash,t['maker'],t['tick'])
+        quote=self.api.ticker(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
+        if bid<=0 or ask<=0:return
+        # If target is already marketable, keep PostOnly and quote at / beyond touch.
+        target=ceil_step(max(target,ask,bid+dec(t['tick'])),t['tick']) if t['side']=='Buy' else floor_step(min(target,bid,ask-dec(t['tick'])),t['tick'])
+        if target<=0:return
+        live_tp=[x for x in orders if x.get('orderLinkId') in t['tp_links']]
+        if len(live_tp)>1:
+            for x in live_tp[1:]:self.cancel(t,x['orderLinkId'])
+            return
+        if live_tp:
+            order=live_tp[0];t['tp_state']='live'
+            # Amend only if remaining size or theoretical TP has materially changed.
+            # Avoid chasing the top-of-book each time if the existing limit is already
+            # at the theoretical target and unchanged position size.
+            needed=exit_price(q,t['side'],cash,t['maker'],t['tick'])
+            old=dec(order['price'])
+            target_bad=(old<needed if t['side']=='Buy' else old>needed)
+            unchanged_position=dec(order.get('leavesQty'))==q
+            set_changed=(t.get('theoretical')!=fmt(needed))
+            if not unchanged_position or target_bad or set_changed:
+                total=q+dec(order.get('cumExecQty'))
+                try:self.api.amend(sym,order['orderLinkId'],fmt(total),fmt(target));t['target']=fmt(target);t['theoretical']=fmt(needed)
+                except Exception:self.warn('amend:'+sym,f'{sym}: тейк не изменён, повторная сверка.')
+            if t['avg_state']=='none' and t['initial'] and self.s['enabled']:
+                self.place_average(t,bid,ask)
+        else:
+            # Confirm preceding order terminal before new TP. Unknown => wait/pause.
+            if t['tp_links'] and t['tp_state'] in ('intent','submitted','live'):
+                prev=self.api.order(sym,t['tp_links'][-1])
+                if not prev:
+                    if time.time()-t.get('tp_intent_at',0)>20:
+                        self.stop(f'{sym}: предыдущий тейк не найден, проверьте вручную.')
+                    return
+                if prev.get('orderStatus') not in TERMINAL:return
+            t['theoretical']=fmt(exit_price(q,t['side'],cash,t['maker'],t['tick']))
+            self.place_tp(t,q,target)
+        self.save()
+    def tick(self):
+        ok=self.refresh()
+        # Even on unrelated account positions, manage only own persisted positions,
+        # no new trades; never touch foreign orders.
+        try:self.sync_funding()
+        except Exception as e:self.warn('funding',f'Funding временно недоступен: {e}; расчёт тейка предварительный.',60)
+        bysym={p['symbol']:p for p in self.last_positions if int(p.get('positionIdx',0))==0}
+        for sym,t in list(self.s['trade'].items()):
+            orders=[o for o in self.last_orders if o.get('symbol')==sym and self.owned_order(o)]
+            try:self.manage(t,bysym.get(sym),orders)
+            except Exception as e:self.warn('manage:'+sym,f'{sym}: ошибка сверки {e}',60)
+        if ok and not self.last_error:
+            self.ready=True
+        self.save()
+    def command(self,text):
+        if text in ('▶️ Старт','/trade'):
+            if not self.live_ok:return '⏳ Канал пока не подключён. Дождитесь уведомления.'
+            try:self.boot()
+            except Exception as e:return f'⚠️ Нельзя запустить: {e}'
+            if not self.ready or any(not t['open_notified'] for t in self.s['trade'].values()):
+                return '⚠️ Есть несверенная сделка. Проверьте Bybit.'
+            self.s['enabled']=True;self.save();return '▶️ DEMO: новые входы разрешены. ×5 · 7 слотов · 15 минут · $0,30.'
+        if text in ('⏸ Пауза','/pause'):
+            self.s['enabled']=False;self.save()
+            # Cancel unfilled averages while paused; don't cancel take-profits.
+            for t in self.s['trade'].values():
+                if t['avg_link'] and t['avg_state'] in ('intent','submitted'):
+                    try:self.cancel(t,t['avg_link']);t['avg_state']='paused'
+                    except Exception:pass
+            self.save();return '⏸ Новые входы остановлены. Тейки открытых позиций продолжают обслуживаться. Отменяю ожидающие усреднения.'
+        if text in ('💰 Баланс','/balance'):
+            w=self.api.wallet()
+            return f"💰 DEMO BYBIT\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не возвращает для Isolated'}\nРасчётный лимит маржи 7 × $40 = $280 без комиссий."
+        if text in ('📂 Позиции','/positions'):
+            pos=self.api.positions()
+            if not pos:return '📂 Открытых позиций нет.'
+            lines=[]
+            for p in pos:
+                sym=p['symbol'];t=self.s['trade'].get(sym)
+                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {t.get('target') if t else 'сторонняя позиция'}")
+            return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)
+        if text in ('📊 Статистика','/stats'):
+            cl=self.s['closed'];n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
+            wins=sum(dec(x['pnl'])>0 for x in cl)
+            floating=ZERO;complete=True
+            for p in self.api.positions():
+                t=self.s['trade'].get(p['symbol']);mark=dec(p.get('markPrice'));q=dec(p.get('size'))
+                if not t or not mark or t.get('cash') is None or dec(t.get('last_q'))!=q:
+                    complete=False;continue
+                floating+=dec(t['cash'])+(q*mark if t['side']=='Buy' else -q*mark)-q*mark*D('.00055')
+            note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
+            return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7"+note
+        if text in ('📡 Сигналы','/signals'):
+            return f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПринято сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nВход только 🟢/🔴 один кружок, ≥15 мин после любого сигнала тикера."
+        return f"🤖 Impulse DEMO\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · 15 мин\nУправление кнопками ниже."

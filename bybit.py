@@ -1,0 +1,100 @@
+"""Bybit V5 HTTP. All private requests are hard-bound to DEMO, never mainnet."""
+import hashlib,hmac,json,time,urllib.parse,urllib.request,urllib.error
+from strategy import dec
+
+DEMO_URL='https://api-demo.bybit.com'
+class ApiError(RuntimeError):
+    def __init__(self,code,msg):
+        self.code=code
+        super().__init__(f'Bybit {code}: {str(msg)[:180]}')
+class Bybit:
+    def __init__(self,key,secret):
+        self.key=key;self.secret=secret.encode()
+        self.offset=0
+    def call(self,path,params=None,post=False,allow=()):
+        params=params or {}
+        payload=json.dumps(params,separators=(',',':'),ensure_ascii=False) if post else urllib.parse.urlencode(params)
+        ts=str(int(time.time()*1000)+self.offset)
+        window='5000'
+        sig=hmac.new(self.secret,(ts+self.key+window+payload).encode(),hashlib.sha256).hexdigest()
+        req=urllib.request.Request(DEMO_URL+path+('?' + payload if payload and not post else ''),
+            data=payload.encode() if post else None, method='POST' if post else 'GET',
+            headers={'Content-Type':'application/json','X-BAPI-API-KEY':self.key,
+            'X-BAPI-TIMESTAMP':ts,'X-BAPI-RECV-WINDOW':window,'X-BAPI-SIGN':sig,'X-BAPI-SIGN-TYPE':'2'})
+        # Never retry order-creating calls blindly. Reconcile by orderLinkId.
+        try:
+            with urllib.request.urlopen(req,timeout=7) as f: data=json.load(f)
+        except (OSError,ValueError) as e:
+            raise RuntimeError('Bybit transport/response error: '+type(e).__name__) from None
+        code=int(data.get('retCode',-1))
+        if code!=0 and code not in allow:raise ApiError(code,data.get('retMsg','unknown'))
+        return data.get('result') or {}
+    def pages(self,path,params):
+        rows=[];cursor=None
+        for _ in range(100):
+            p=dict(params)
+            if cursor:p['cursor']=cursor
+            r=self.call(path,p)
+            rows.extend(r.get('list',[]))
+            nxt=r.get('nextPageCursor')
+            if not nxt:return rows
+            if nxt==cursor:raise RuntimeError('Bybit pagination loop')
+            cursor=nxt
+        raise RuntimeError('Bybit pagination limit')
+    def account(self):return self.call('/v5/account/info')
+    def wallet(self):
+        rows=self.call('/v5/account/wallet-balance',{'accountType':'UNIFIED','coin':'USDT'}).get('list',[])
+        if not rows:raise RuntimeError('No unified account wallet')
+        a=rows[0];coins=a.get('coin',[]);u=next((i for i in coins if i.get('coin')=='USDT'),{})
+        return {'equity':str(u.get('equity') or a.get('totalEquity') or 0),'wallet':str(u.get('walletBalance') or 0),'available':a.get('totalAvailableBalance') or None}
+    def positions(self):
+        return [p for p in self.pages('/v5/position/list',{'category':'linear','settleCoin':'USDT','limit':200}) if dec(p.get('size'))>0]
+    def orders(self):
+        return self.pages('/v5/order/realtime',{'category':'linear','settleCoin':'USDT','openOnly':0,'limit':50})
+    def order(self,symbol,link):
+        par={'category':'linear','symbol':symbol,'orderLinkId':link}
+        for path in ['/v5/order/realtime','/v5/order/history']:
+            r=self.call(path,par).get('list',[])
+            if r:return r[0]
+        return None
+    def instrument(self,s):
+        a=self.call('/v5/market/instruments-info',{'category':'linear','symbol':s}).get('list',[])
+        return a[0] if a else None
+    def ticker(self,s):
+        a=self.call('/v5/market/tickers',{'category':'linear','symbol':s}).get('list',[])
+        if not a:raise ValueError('Нет котировки')
+        return a[0]
+    def leverage(self,s):
+        self.call('/v5/position/set-leverage',{'category':'linear','symbol':s,'buyLeverage':'5','sellLeverage':'5'},True,allow=(110043,))
+    def fee(self,s):
+        try:
+            r=self.call('/v5/account/fee-rate',{'category':'linear','symbol':s}).get('list',[])
+            if r and r[0].get('makerFeeRate') not in ('',None):
+                return dec(r[0]['makerFeeRate']),dec(r[0]['takerFeeRate']),True
+        except (ApiError,RuntimeError):pass
+        return dec('.0002'),dec('.00055'),False
+    def create(self,s,side,qty,link,price=None,reduce=False):
+        p={'category':'linear','symbol':s,'side':side,'qty':str(qty),'orderLinkId':link,
+           'positionIdx':0,'reduceOnly':reduce,'orderType':'Market' if price is None else 'Limit'}
+        p.update({'timeInForce':'IOC','slippageToleranceType':'Percent','slippageTolerance':'0.10'} if price is None else
+                 {'timeInForce':'PostOnly','price':str(price)})
+        return self.call('/v5/order/create',p,True)
+    def cancel(self,s,link):
+        return self.call('/v5/order/cancel',{'category':'linear','symbol':s,'orderLinkId':link},True,allow=(110001,110008,110010))
+    def amend(self,s,link,qty,price):
+        return self.call('/v5/order/amend',{'category':'linear','symbol':s,'orderLinkId':link,'qty':str(qty),'price':str(price)},True,allow=(110001,110008,110010,110043))
+    def executions(self,s,start,end):
+        rows=[]
+        a=max(0,int(start));end=int(end)
+        while a<=end:
+            z=min(end,a+7*86400000-1000)
+            rows+=self.pages('/v5/execution/list',{'category':'linear','symbol':s,'startTime':a,'endTime':z,'limit':100})
+            a=z+1
+        return rows
+    def funding(self,start,end):
+        rows=[];a=max(0,int(start));end=int(end)
+        while a<=end:
+            z=min(end,a+7*86400000-1000)
+            rows+=self.pages('/v5/account/transaction-log',{'accountType':'UNIFIED','category':'linear','currency':'USDT','type':'SETTLEMENT','startTime':a,'endTime':z,'limit':50})
+            a=z+1
+        return rows
