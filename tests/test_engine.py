@@ -6,7 +6,7 @@ from bybit import DEMO_URL
 class Fake:
     def __init__(self):
         self.ps={};self.os={};self.hist={};self.ex=[];self.counter=0;self.created=[];self.fund=[]
-        self.account_mode='ISOLATED_MARGIN';self.fail_create=False
+        self.account_mode='REGULAR_MARGIN';self.fail_create=False
     def account(self):return {'marginMode':self.account_mode}
     def wallet(self):return {'wallet':'1300','equity':'1300','available':None}
     def positions(self):return list(self.ps.values())
@@ -115,7 +115,12 @@ class EngineTest(unittest.TestCase):
         e=Engine(self.api,self.store,self.notes.append);e.boot();e.set_live(True);e.tick()
         self.assertEqual(len(self.api.ps),1)
         self.assertEqual(len([o for o in self.api.created if o[4] is None]),1)
-    def test_cross_rejected(self):
-        self.api.account_mode='REGULAR_MARGIN'
+    def test_portfolio_rejected(self):
+        self.api.account_mode='PORTFOLIO_MARGIN'
         with self.assertRaises(RuntimeError):self.e.boot()
+    def test_isolated_rejected(self):
+        self.api.account_mode='ISOLATED_MARGIN'
+        with self.assertRaises(RuntimeError):self.e.boot()
+    def test_cross_accepted(self):
+        self.e.boot();self.assertTrue(self.e.ready);self.assertEqual(self.e.margin_mode,'CROSS')
 if __name__=='__main__':unittest.main()

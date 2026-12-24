@@ -25,8 +25,9 @@ class Engine:
         self.warn('stop:'+reason,reason)
     def boot(self):
         a=self.api.account()
-        if a.get('marginMode')!='ISOLATED_MARGIN':
-            raise RuntimeError('В Bybit DEMO включите Isolated Margin, не Cross/Portfolio')
+        if a.get('marginMode')!='REGULAR_MARGIN':
+            raise RuntimeError('В Bybit DEMO включите Cross Margin (не Portfolio или Isolated)')
+        self.margin_mode='CROSS'
         # Must use a dedicated demo UTA, one-way mode, no manual positions/orders.
         if not self.refresh():
             raise RuntimeError(self.last_error or 'Не удалось сверить аккаунт')
@@ -306,7 +307,7 @@ class Engine:
             except Exception as e:return f'⚠️ Нельзя запустить: {e}'
             if not self.ready or any(not t['open_notified'] for t in self.s['trade'].values()):
                 return '⚠️ Есть несверенная сделка. Проверьте Bybit.'
-            self.s['enabled']=True;self.save();return '▶️ DEMO: новые входы разрешены. ×5 · 7 слотов · 15 минут · $0,30.'
+            self.s['enabled']=True;self.save();return '▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 слотов · 15 минут · $0,30.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
@@ -317,7 +318,7 @@ class Engine:
             self.save();return '⏸ Новые входы остановлены. Тейки открытых позиций продолжают обслуживаться. Отменяю ожидающие усреднения.'
         if text in ('💰 Баланс','/balance'):
             w=self.api.wallet()
-            return f"💰 DEMO BYBIT\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не возвращает для Isolated'}\nРасчётный лимит маржи 7 × $40 = $280 без комиссий."
+            return f"💰 DEMO BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНачальная маржа при 7 двойных входах ≈ $280 без комиссий. Cross использует общий баланс; это не предел потерь."
         if text in ('📂 Позиции','/positions'):
             pos=self.api.positions()
             if not pos:return '📂 Открытых позиций нет.'
@@ -339,4 +340,4 @@ class Engine:
             return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7"+note
         if text in ('📡 Сигналы','/signals'):
             return f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПринято сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nВход только 🟢/🔴 один кружок, ≥15 мин после любого сигнала тикера."
-        return f"🤖 Impulse DEMO\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · 15 мин\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · 15 мин\nУправление кнопками ниже."

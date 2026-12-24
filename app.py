@@ -130,8 +130,8 @@ def run():
         threading.Thread(target=f,args=args,daemon=True).start()
     try:
         engine.boot()
-        LOG.info('DEMO account verified; stored enabled=%s',store.data['enabled'])
-        outgoing.put('🤖 Impulse DEMO подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
+        LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
+        outgoing.put('🤖 Impulse DEMO Cross подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e))
     next_tick=0;last_err=0
