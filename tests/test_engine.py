@@ -123,4 +123,28 @@ class EngineTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):self.e.boot()
     def test_cross_accepted(self):
         self.e.boot();self.assertTrue(self.e.ready);self.assertEqual(self.e.margin_mode,'CROSS')
+    def test_skip_reason_menu(self):
+        self.signal(1,dots=2);self.signal(2);self.signal(3,'BUSDT',ago=60)
+        msg=self.e.command('/signals')
+        self.assertIn('Не один кружок: 1',msg)
+        self.assertIn('Пауза по тикеру <15 мин: 1',msg)
+        self.assertIn('Устаревший сигнал: 1',msg)
+        self.assertEqual(self.e.s['skipped'],3)
+    def test_fee_warning_quiet(self):
+        self.api.fee=lambda s:(D('.0002'),D('.00055'),False)
+        self.signal(1);self.e.tick()
+        self.assertTrue(any('Открыта' in n for n in self.notes))
+        self.assertFalse(any('тариф maker' in n for n in self.notes))
+    def test_ledger_warning_quiet_then_critical(self):
+        self.signal(1);self.api.ex.clear();self.e.tick()
+        self.assertFalse(any('сверка' in n or 'расхождение' in n for n in self.notes))
+        self.e.s['trade']['AUSDT']['ledger_since']=time.time()-31
+        self.e.tick()
+        self.assertTrue(any('более 30 секунд' in n for n in self.notes))
+    def test_existing_volume_skip_migration(self):
+        self.e.s['skipped']=4;self.e.s.pop('skip_reasons');self.e.s.pop('recent_skips')
+        self.store.save()
+        e=Engine(self.api,self.store,self.notes.append)
+        self.assertEqual(e.s['skip_reasons']['До обновления v3'],4)
+        self.assertEqual(e.s['recent_skips'],[])
 if __name__=='__main__':unittest.main()

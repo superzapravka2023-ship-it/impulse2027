@@ -12,14 +12,28 @@ class Engine:
         self.max_age=max_age;self.ready=False;self.last_error='';self.live_ok=False
         self.funding_at=0;self.last_sync=0;self.last_positions=[];self.last_orders=[]
         self.last_warn={}
+        if 'skip_reasons' not in self.s:
+            self.s['skip_reasons']={'До обновления v3':self.s['skipped']} if self.s['skipped'] else {}
+        self.s.setdefault('recent_skips',[])
+        self.save()
     def save(self):self.store.save()
     def push(self,msg):
         LOG.info('%s',msg)
         try:self.notify(msg)
         except Exception:LOG.warning('Notification queue failed')
-    def warn(self,key,msg,interval=120):
+    def warn(self,key,msg,interval=120,silent=False):
         if time.time()-self.last_warn.get(key,0)>=interval:
-            self.last_warn[key]=time.time();self.push('⚠️ '+msg)
+            self.last_warn[key]=time.time()
+            if silent:LOG.info('%s',msg)
+            else:self.push('⚠️ '+msg)
+    def skip(self,reason,sig,detail=None):
+        self.s['skipped']+=1
+        reasons=self.s['skip_reasons'];reasons[reason]=reasons.get(reason,0)+1
+        stamp=time.time()
+        self.s['recent_skips'].append(dict(symbol=sig.symbol,reason=reason,detail=(detail or '')[:180],time=stamp,message_id=sig.message_id))
+        self.s['recent_skips']=self.s['recent_skips'][-30:]
+        LOG.info('SIGNAL SKIP %s: %s %s (msg %s)',sig.symbol,reason,detail or '',sig.message_id)
+        self.save()
     def stop(self,reason):
         self.s['enabled']=False;self.ready=False;self.last_error=reason;self.save()
         self.warn('stop:'+reason,reason)
@@ -60,25 +74,42 @@ class Engine:
             # Every alert (including red/green repeated dots and rejected trades) updates cooldown.
             self.s['cooldown'][sig.symbol]=max(epoch,prev or 0)
             self.save() # reserve message before any side effect
-            if warm or not signal_fresh(sig,prev,time.time(),self.max_age):
-                if not warm:self.s['skipped']+=1
-                continue
-            if not (self.s['enabled'] and self.live_ok and self.ready):
-                self.s['skipped']+=1;continue
+            if warm:continue
+            if sig.circles!=1:
+                self.skip('Не один кружок',sig);continue
+            if not D('3')<=sig.percent<=D('5'):
+                self.skip('Импульс вне 3–5%',sig);continue
+            if prev is not None and sig.epoch-prev<COOLDOWN_SECONDS:
+                self.skip('Пауза по тикеру <15 мин',sig,f'{max(0,sig.epoch-prev)/60:.1f} мин');continue
+            if not (-2<=time.time()-sig.epoch<=self.max_age):
+                self.skip('Устаревший сигнал',sig);continue
+            if not self.s['enabled']:
+                self.skip('Торговля на паузе',sig);continue
+            if not self.live_ok or not self.ready:
+                self.skip('Нет связи или сверки',sig);continue
             try:self.enter(sig)
+            except ValueError as e:
+                self.skip(str(e),sig)
+            except ApiError as e:
+                self.skip('Bybit отклонил вход',sig,f'код {e.code}: {e}')
+                self.warn('entry:'+sig.symbol,f'{sig.symbol}: {e}',120,silent=True)
             except Exception as e:
-                self.s['skipped']+=1
-                self.warn('entry:'+sig.symbol,f'{sig.symbol}: вход пропущен или не подтверждён ({e}).')
+                self.skip('Ошибка подготовки входа',sig,type(e).__name__)
+                self.warn('entry:'+sig.symbol,f'{sig.symbol}: ошибка подготовки входа ({type(e).__name__}).',120)
         cutoff=time.time()-7*86400
         self.s['cooldown']={k:v for k,v in self.s['cooldown'].items() if v>cutoff}
         self.save()
     def enter(self,sig):
-        if sig.symbol in self.s['trade'] or len(self.s['trade'])>=MAX_POSITIONS:
-            self.s['skipped']+=1;return
-        if not self.refresh():return
+        if sig.symbol in self.s['trade']:
+            self.skip('Позиция по тикеру уже существует',sig);return
+        if len(self.s['trade'])>=MAX_POSITIONS:
+            self.skip('Заняты все 7 слотов',sig);return
+        if not self.refresh():
+            self.skip('Сверка аккаунта не пройдена',sig);return
         if len(self.last_positions)>=MAX_POSITIONS:
-            self.s['skipped']+=1;return
-        if not self.s['enabled'] or not self.live_ok:return
+            self.skip('Заняты все 7 слотов',sig);return
+        if not self.s['enabled'] or not self.live_ok:
+            self.skip('Пауза/нет связи',sig);return
         ins=self.api.instrument(sig.symbol)
         if not ins or ins.get('status')!='Trading' or ins.get('contractType')!='LinearPerpetual' or ins.get('settleCoin')!='USDT':
             raise ValueError('Не USDT perpetual в Trading')
@@ -239,12 +270,16 @@ class Engine:
         if pos.get('leverage') not in ('','5','5.0',5,None):
             self.stop(f'{sym}: плечо отличается от ×5, проверьте вручную.')
         if actual != (q if t['side']=='Buy' else -q):
-            self.warn('ledger:'+sym,f'{sym}: сверяю исполнение с фактической позицией, тейк не будет дублироваться.',60)
+            if not t.get('ledger_since'):t['ledger_since']=time.time();self.save()
+            if time.time()-t['ledger_since']>=30:
+                self.warn('ledger-critical:'+sym,f'{sym}: расхождение исполнения и фактической позиции более 30 секунд. Проверьте тейк в Bybit.',120)
+            else:self.warn('ledger:'+sym,f'{sym}: обычная сверка исполнения и позиции.',60,silent=True)
             return
+        t.pop('ledger_since',None)
         if not t['open_notified']:
-            if not t['fee_verified']:self.warn('fee:'+sym,f'{sym}: тариф maker не подтверждён API DEMO, расчёт по 0,02%; фактические комиссии будут в статистике.')
+            if not t['fee_verified']:self.warn('fee:'+sym,f'{sym}: тариф maker не подтверждён API DEMO, расчёт по 0,02%; фактические комиссии будут в статистике.',silent=True)
             t['open_notified']=True;t['entry_state']='filled';self.save()
-            self.push(f"🟢 DEMO | Открыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nФакт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT | ×5\nСигнал: https://t.me/{SOURCE}/{t['signal_id']}")
+            self.push(f"{chr(0x1f7e2) if t['side']=='Buy' else chr(0x1f534)} DEMO | Открыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nФакт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT | ×5\nСигнал: https://t.me/{SOURCE}/{t['signal_id']}")
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
@@ -339,5 +374,10 @@ class Engine:
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7"+note
         if text in ('📡 Сигналы','/signals'):
-            return f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПринято сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nВход только 🟢/🔴 один кружок, ≥15 мин после любого сигнала тикера."
+            reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
+            recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7\nВход только 🟢/🔴 один кружок, ≥15 мин после любого сигнала тикера."
+            if reasons:msg+='\n\nПричины пропусков:\n'+reasons
+            if recent:msg+='\n\nПоследние пропуски:\n'+recent
+            return msg
         return f"🤖 Impulse DEMO · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · 15 мин\nУправление кнопками ниже."
