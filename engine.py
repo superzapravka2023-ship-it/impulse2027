@@ -90,7 +90,7 @@ class Engine:
             if not D('3')<=sig.percent<=D('5'):
                 self.skip('Импульс вне 3–5%',sig);continue
             if prev is not None and sig.epoch-prev<COOLDOWN_SECONDS:
-                self.skip('Пауза по тикеру <15 мин',sig,f'{max(0,sig.epoch-prev)/60:.1f} мин');continue
+                self.skip(f'Пауза по тикеру <{COOLDOWN_MINUTES} мин',sig,f'{max(0,sig.epoch-prev)/60:.1f} мин');continue
             if not (-2<=time.time()-sig.epoch<=self.max_age):
                 self.skip('Устаревший сигнал',sig);continue
             if not self.s['enabled']:
@@ -438,7 +438,7 @@ class Engine:
             except Exception as e:return f'⚠️ Нельзя запустить: {e}'
             if not self.ready or any(not t['open_notified'] for t in self.s['trade'].values()):
                 return '⚠️ Есть несверенная сделка. Проверьте Bybit.'
-            self.s['enabled']=True;self.save();return '▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 слотов · 15 минут · $0,30.'
+            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 слотов · {COOLDOWN_MINUTES} минут · $0,30.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
@@ -473,8 +473,8 @@ class Engine:
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7\nВход только 🟢/🔴 один кружок, ≥15 мин после любого сигнала тикера."
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7\nВход только 🟢/🔴 один кружок, ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера."
             if reasons:msg+='\n\nПричины пропусков:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · 15 мин\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · {COOLDOWN_MINUTES} мин\nУправление кнопками ниже."

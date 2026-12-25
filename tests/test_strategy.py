@@ -9,9 +9,9 @@ class Math(unittest.TestCase):
     def test_no_non_usdt(self):self.assertEqual(parse('🟢 BTCUSD up to 3.2%',1,1),[])
     def test_cooldown(self):
         s=Signal('AUSDT','Buy',1,D('3.2'),1000,1,0)
-        self.assertTrue(signal_fresh(s,100,1001))
-        self.assertFalse(signal_fresh(s,101,1001))
-        self.assertFalse(signal_fresh(s,99,1013))
+        self.assertTrue(signal_fresh(s,580,1001))
+        self.assertFalse(signal_fresh(s,581,1001))
+        self.assertFalse(signal_fresh(s,579,1013))
     def test_two_dot(self):self.assertFalse(signal_fresh(Signal('AUSDT','Buy',2,D('5.1'),1000,1,0),0,1001))
     def test_long_tp(self):
         p=exit_price(D('10'),'Buy',D('-100.055'),D('.0002'),D('.00001'))

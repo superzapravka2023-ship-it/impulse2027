@@ -86,7 +86,7 @@ async def channel_listener(config,incoming):
             if not isinstance(entity,Channel) or entity.username.lower()!=SOURCE.lower() or not entity.broadcast:
                 raise RuntimeError('Источник не является ожидаемым публичным каналом')
             if getattr(entity,'left',False):raise RuntimeError('Подпишитесь на канал @'+SOURCE+' в личном Telegram')
-            # Seed 15-minute history without allowing trades; buffer any new events during warm-up.
+            # Seed cooldown-window history without allowing trades; buffer any new events during warm-up.
             buffer=[];initializing=True
             async def handler(event):
                 value=(event.id,event.date.timestamp(),event.raw_text)

@@ -57,8 +57,8 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len(self.api.created),0)
     def test_repeat_prevents_trade(self):
         self.signal(1,dots=2);self.signal(2);self.assertEqual(len(self.api.created),0)
-    def test_cooldown_after_15(self):
-        self.signal(1,ago=901,warm=True)
+    def test_cooldown_after_7(self):
+        self.signal(1,ago=421,warm=True)
         self.signal(2)
         self.assertEqual(len(self.api.created),1)
     def test_active_cap(self):
@@ -127,7 +127,7 @@ class EngineTest(unittest.TestCase):
         self.signal(1,dots=2);self.signal(2);self.signal(3,'BUSDT',ago=60)
         msg=self.e.command('/signals')
         self.assertIn('Не один кружок: 1',msg)
-        self.assertIn('Пауза по тикеру <15 мин: 1',msg)
+        self.assertIn('Пауза по тикеру <7 мин: 1',msg)
         self.assertIn('Устаревший сигнал: 1',msg)
         self.assertEqual(self.e.s['skipped'],3)
     def test_fee_warning_quiet(self):
@@ -231,4 +231,15 @@ class EngineTest(unittest.TestCase):
         self.e.tick()
         self.assertIn('AUSDT',self.e.s['trade'])
         self.assertFalse(self.e.s['unreconciled_closed'])
+    def test_cooldown_reject_just_under_7(self):
+        self.signal(1,ago=419,warm=True);self.signal(2)
+        self.assertFalse(self.api.created)
+    def test_cooldown_label_and_historical_counts(self):
+        self.e.s['skip_reasons']['Пауза по тикеру <15 мин']=136
+        self.signal(1,dots=2);self.signal(2)
+        msg=self.e.command('/signals')
+        self.assertIn('Пауза по тикеру <15 мин: 136',msg)
+        self.assertIn('Пауза по тикеру <7 мин: 1',msg)
+        self.assertIn('≥7 мин',msg)
+        self.assertIn('7 минут',self.e.command('/trade'))
 if __name__=='__main__':unittest.main()
