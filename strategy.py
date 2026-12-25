@@ -9,6 +9,8 @@ NOTIONAL=D('100')
 TARGET=D('0.30')
 LEVERAGE=5
 MAX_POSITIONS=7
+MAX_DOUBLE_POSITIONS=1
+IMPULSE_RANGES={1:(D("3"),D("5")),2:(D("5"),D("7"))}
 COOLDOWN_SECONDS=6*60
 COOLDOWN_MINUTES=COOLDOWN_SECONDS//60
 MAX_SPREAD=D(".0020")
@@ -54,8 +56,12 @@ def parse(text,epoch,message_id):
         out.append(Signal(m[2].upper(),side,len(dots),abs(dec(m[4])),epoch,message_id,i))
     return out
 
+def impulse_valid(s):
+    bounds=IMPULSE_RANGES.get(s.circles)
+    return bounds is not None and bounds[0]<=s.percent<=bounds[1]
+
 def signal_fresh(s,last,now,max_age=10):
-    return (s.circles==1 and D('3')<=s.percent<=D('5') and
+    return (impulse_valid(s) and
             (last is None or s.epoch-last>=COOLDOWN_SECONDS) and
             -2<=now-s.epoch<=max_age)
 

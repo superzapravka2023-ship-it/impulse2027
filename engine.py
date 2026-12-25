@@ -72,6 +72,9 @@ class Engine:
     def owned_order(self,o):
         t=self.s['trade'].get(o.get('symbol'))
         return t is not None and (o.get('orderLinkId') or '') in t['links']
+    def double_slots(self):
+        # Includes reservations not yet confirmed by the exchange; old v6 cycles were all one-circle.
+        return sum(t.get('circles',1)==2 for t in self.s['trade'].values())
     def set_live(self,value):
         self.live_ok=value
     def handle_message(self,message_id,epoch,text,warm=False):
@@ -85,10 +88,10 @@ class Engine:
             self.s['cooldown'][sig.symbol]=max(epoch,prev or 0)
             self.save() # reserve message before any side effect
             if warm:continue
-            if sig.circles!=1:
-                self.skip('Не один кружок',sig);continue
-            if not D('3')<=sig.percent<=D('5'):
-                self.skip('Импульс вне 3–5%',sig);continue
+            if sig.circles not in IMPULSE_RANGES:
+                self.skip('Не один или два кружка',sig);continue
+            if not impulse_valid(sig):
+                self.skip('Импульс вне диапазона 3–5%' if sig.circles==1 else 'Импульс вне диапазона 5–7%',sig);continue
             if prev is not None and sig.epoch-prev<COOLDOWN_SECONDS:
                 self.skip(f'Пауза по тикеру <{COOLDOWN_MINUTES} мин',sig,f'{max(0,sig.epoch-prev)/60:.1f} мин');continue
             if not (-2<=time.time()-sig.epoch<=self.max_age):
@@ -114,6 +117,8 @@ class Engine:
             self.skip('Позиция по тикеру уже существует',sig);return
         if len(self.s['trade'])>=MAX_POSITIONS:
             self.skip('Заняты все 7 слотов',sig);return
+        if sig.circles==2 and self.double_slots()>=MAX_DOUBLE_POSITIONS:
+            self.skip('Занят лимит двойных сигналов (1 слот)',sig);return
         if not self.refresh():
             self.skip('Сверка аккаунта не пройдена',sig);return
         if len(self.last_positions)>=MAX_POSITIONS:
@@ -143,7 +148,7 @@ class Engine:
             raise ValueError('Сигнал устарел при подготовке')
         # Persist reservation prior to sending, with deterministic exchange id.
         base=link_id(sig);link=base+'e'
-        t=dict(symbol=sig.symbol,side=sig.side,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
+        t=dict(symbol=sig.symbol,side=sig.side,circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
              entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
              minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
              maxlimit=str(qdata.get('maxOrderQty','0')),maker=str(maker),fee_verified=verified,
@@ -351,13 +356,13 @@ class Engine:
             self.sync_funding(force=True)
             _,cash,fees,funding=ledger(ex,t['funding'].values())
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
-                        averaged=bool(avg_fills),closed_at=time.time(),signal_id=t['signal_id'])
+                        averaged=bool(avg_fills),closed_at=time.time(),signal_id=t['signal_id'],circles=t.get('circles',1))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
             self.s['closed'].append(result)
             self.s['trade'].pop(sym,None);self.save()
             icon='✅' if cash>0 else '🔻'
-            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\n{'Закрытие вручную · ' if manual else ''}Чистый PnL: {cash:+.4f} USDT\nКомиссии: {fees:.4f} | Funding: {funding:+.4f}")
+            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\n{'Закрытие вручную · ' if manual else ''}Чистый PnL: {cash:+.4f} USDT\nКружков: {t.get('circles',1)}\nКомиссии: {fees:.4f} | Funding: {funding:+.4f}")
             return
         t['settle_since']=0
         t.pop('unresolved_flat_since',None)
@@ -375,7 +380,7 @@ class Engine:
         if not t['open_notified']:
             if not t['fee_verified']:self.warn('fee:'+sym,f'{sym}: тариф maker не подтверждён API DEMO, расчёт по 0,02%; фактические комиссии будут в статистике.',silent=True)
             t['open_notified']=True;t['entry_state']='filled';self.save()
-            self.push(f"{chr(0x1f7e2) if t['side']=='Buy' else chr(0x1f534)} DEMO | Открыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nФакт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT | ×5\nСигнал: https://t.me/{SOURCE}/{t['signal_id']}")
+            self.push(f"{chr(0x1f7e2) if t['side']=='Buy' else chr(0x1f534)} DEMO | Открыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nФакт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT | ×5\nКружков: {t.get('circles',1)}\nСигнал: https://t.me/{SOURCE}/{t['signal_id']}")
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
@@ -438,7 +443,7 @@ class Engine:
             except Exception as e:return f'⚠️ Нельзя запустить: {e}'
             if not self.ready or any(not t['open_notified'] for t in self.s['trade'].values()):
                 return '⚠️ Есть несверенная сделка. Проверьте Bybit.'
-            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 слотов · {COOLDOWN_MINUTES} минут · спред ≤{MAX_SPREAD_LABEL} · $0,30.'
+            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · спред ≤{MAX_SPREAD_LABEL} · $0,30.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
@@ -467,14 +472,17 @@ class Engine:
                 if not t or not mark or t.get('cash') is None or dec(t.get('last_q'))!=q:
                     complete=False;continue
                 floating+=dec(t['cash'])+(q*mark if t['side']=='Buy' else -q*mark)-q*mark*D('.00055')
+            doubles=[x for x in cl if x.get('circles',1)==2]
+            double_pnl=sum((dec(x['pnl']) for x in doubles),ZERO)
+            by_signal=f'\n1 кружок (закрыто): {n-len(doubles)} · PnL {pnl-double_pnl:+.4f} USDT\n2 кружка (закрыто): {len(doubles)} · PnL {double_pnl:+.4f} USDT'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             if self.s['unreconciled_closed']:note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.s['unreconciled_closed'])} (не включены в итог)."
-            return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7"+note
+            return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7\nВход только 🟢/🔴 один кружок, ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера.\nДействующий лимит спреда: ≤{MAX_SPREAD_LABEL}."
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nДействующий лимит спреда: ≤{MAX_SPREAD_LABEL}."
             if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · {COOLDOWN_MINUTES} мин · спред ≤{MAX_SPREAD_LABEL}\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO v7 · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nЦель +$0,30 net · {COOLDOWN_MINUTES} мин · спред ≤{MAX_SPREAD_LABEL}\nУправление кнопками ниже."

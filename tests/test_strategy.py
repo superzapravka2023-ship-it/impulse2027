@@ -12,7 +12,14 @@ class Math(unittest.TestCase):
         self.assertTrue(signal_fresh(s,640,1001))
         self.assertFalse(signal_fresh(s,641,1001))
         self.assertFalse(signal_fresh(s,639,1013))
-    def test_two_dot(self):self.assertFalse(signal_fresh(Signal('AUSDT','Buy',2,D('5.1'),1000,1,0),0,1001))
+    def test_two_dot(self):self.assertTrue(signal_fresh(Signal('AUSDT','Buy',2,D('5.1'),1000,1,0),0,1001))
+    def test_impulse_ranges(self):
+        for n,percent,valid in [(1,'3',True),(1,'5',True),(1,'5.01',False),(2,'4.99',False),(2,'5',True),(2,'7',True),(2,'7.01',False),(3,'7.5',False)]:
+            with self.subTest(n=n,percent=percent):self.assertEqual(impulse_valid(Signal('AUSDT','Buy',n,D(percent),1000,1,0)),valid)
+    def test_double_cooldown(self):
+        sig=Signal('AUSDT','Sell',2,D('6'),1000,1,0)
+        self.assertTrue(signal_fresh(sig,640,1001))
+        self.assertFalse(signal_fresh(sig,641,1001))
     def test_long_tp(self):
         p=exit_price(D('10'),'Buy',D('-100.055'),D('.0002'),D('.00001'))
         self.assertGreaterEqual(p*D('10')*(1-D('.0002'))-D('100.055'),D('.30'))

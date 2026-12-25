@@ -48,15 +48,16 @@ class EngineTest(unittest.TestCase):
         self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
         self.e.s['enabled']=True
     def tearDown(self):self.store.close();self.d.cleanup()
-    def signal(self,n,sym='AUSDT',side='Buy',dots=1,ago=0,warm=False):
+    def signal(self,n,sym='AUSDT',side='Buy',dots=1,ago=0,warm=False,pct=None):
         c='🟢' if side=='Buy' else '🔴';word='up' if side=='Buy' else 'down'
-        self.e.handle_message(n,time.time()-ago,' '.join([c]*dots)+f' {sym} {word} to 3.5%',warm)
+        pct=pct if pct is not None else {1:'3.5',2:'5.5',3:'7.5',4:'10.5'}.get(dots,'3.5')
+        self.e.handle_message(n,time.time()-ago,' '.join([c]*dots)+f' {sym} {word} to {pct}%',warm)
     def test_demo_only(self):self.assertEqual(DEMO_URL,'https://api-demo.bybit.com')
-    def test_no_historical_or_multidot(self):
-        self.signal(1,'AUSDT',warm=True);self.signal(2,'BUSDT',dots=2);self.signal(3,'CUSDT',ago=60)
+    def test_no_historical_or_three_dot(self):
+        self.signal(1,'AUSDT',warm=True);self.signal(2,'BUSDT',dots=3);self.signal(3,'CUSDT',ago=60)
         self.assertEqual(len(self.api.created),0)
     def test_repeat_prevents_trade(self):
-        self.signal(1,dots=2);self.signal(2);self.assertEqual(len(self.api.created),0)
+        self.signal(1,dots=3);self.signal(2);self.assertEqual(len(self.api.created),0)
     def test_cooldown_after_6(self):
         self.signal(1,ago=361,warm=True)
         self.signal(2)
@@ -124,9 +125,9 @@ class EngineTest(unittest.TestCase):
     def test_cross_accepted(self):
         self.e.boot();self.assertTrue(self.e.ready);self.assertEqual(self.e.margin_mode,'CROSS')
     def test_skip_reason_menu(self):
-        self.signal(1,dots=2);self.signal(2);self.signal(3,'BUSDT',ago=60)
+        self.signal(1,dots=3);self.signal(2);self.signal(3,'BUSDT',ago=60)
         msg=self.e.command('/signals')
-        self.assertIn('Не один кружок: 1',msg)
+        self.assertIn('Не один или два кружка: 1',msg)
         self.assertIn('Пауза по тикеру <6 мин: 1',msg)
         self.assertIn('Устаревший сигнал: 1',msg)
         self.assertEqual(self.e.s['skipped'],3)
@@ -238,7 +239,7 @@ class EngineTest(unittest.TestCase):
         self.e.s['skip_reasons']['Пауза по тикеру <15 мин']=136
         self.e.s['skip_reasons']['Пауза по тикеру <7 мин']=12
         self.e.s['skip_reasons']['Спред >0,15%']=12
-        self.signal(1,dots=2);self.signal(2)
+        self.signal(1,dots=3);self.signal(2)
         msg=self.e.command('/signals')
         self.assertIn('Пауза по тикеру <15 мин: 136',msg)
         self.assertIn('Пауза по тикеру <7 мин: 12',msg)
@@ -261,4 +262,66 @@ class EngineTest(unittest.TestCase):
         self.signal(1)
         self.assertEqual(len(self.api.created),0)
         self.assertIn('Спред >0,20%: 1',self.e.command('/signals'))
+    def test_double_and_single_share_pool(self):
+        self.signal(1,'AUSDT',dots=2);self.signal(2,'BUSDT',dots=2)
+        self.assertEqual(self.e.double_slots(),1)
+        self.assertIn('Занят лимит двойных сигналов',self.e.command('/signals'))
+        for n in range(3,9):self.signal(n,f'S{n}USDT')
+        self.assertEqual(len(self.e.s['trade']),7);self.assertEqual(len(self.api.created),7)
+        self.signal(9,'XUSDT');self.assertEqual(len(self.api.created),7)
+    def test_no_reserved_slot(self):
+        for n in range(1,8):self.signal(n,f'S{n}USDT')
+        self.signal(8,'DOUBLEUSDT',dots=2)
+        self.assertEqual(len(self.e.s['trade']),7);self.assertEqual(self.e.double_slots(),0)
+        self.assertEqual(len(self.api.created),7)
+    def test_double_short_and_range(self):
+        self.signal(1,'AUSDT',side='Sell',dots=2,pct='4.99')
+        self.signal(2,'BUSDT',side='Sell',dots=2,pct='7.01')
+        self.assertFalse(self.api.created)
+        self.signal(3,'CUSDT',side='Sell',dots=2,pct='5')
+        self.assertEqual(self.e.s['trade']['CUSDT']['circles'],2)
+        self.assertEqual(self.api.created[0][1],'Sell')
+    def test_double_shared_pause(self):
+        self.signal(1,'AUSDT',ago=359,warm=True)
+        self.signal(2,'AUSDT',dots=2)
+        self.assertEqual(len(self.api.created),0)
+        self.signal(3,'BUSDT',dots=3,ago=359,warm=True)
+        self.signal(4,'BUSDT',dots=2)
+        self.assertEqual(len(self.api.created),0)
+        self.signal(5,'CUSDT',dots=1,ago=361,warm=True)
+        self.signal(6,'CUSDT',dots=2)
+        self.assertEqual(len(self.api.created),1)
+    def test_double_persist_and_release(self):
+        self.signal(1,'AUSDT',dots=2);self.e.tick();self.e.tick()
+        t=self.e.s['trade']['AUSDT']; self.store.close()
+        self.store=Store(self.d.name,'demo-key')
+        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        t=self.e.s['trade']['AUSDT']
+        self.signal(2,'BUSDT',dots=2)
+        self.assertNotIn('BUSDT',self.e.s['trade'])
+        q=self.api.ps['AUSDT']['size'];self.api.fill('AUSDT','Sell',q,'10.10','manual',False)
+        self.e.tick();self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
+        self.assertEqual(self.e.double_slots(),0)
+        self.assertEqual(self.e.s['closed'][0]['circles'],2)
+        self.assertIn('2 кружка (закрыто): 1',self.e.command('/stats'))
+        self.signal(3,'CUSDT',dots=2);self.assertEqual(self.e.double_slots(),1)
+    def test_legacy_trade_migration(self):
+        self.signal(1,'AUSDT');self.e.tick()
+        self.e.s['trade']['AUSDT'].pop('circles');self.store.save()
+        self.store.close();self.store=Store(self.d.name,'demo-key')
+        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.signal(2,'BUSDT',dots=2)
+        self.assertEqual(self.e.double_slots(),1)
+        self.assertIn('AUSDT',self.e.s['trade'])
+    def test_pending_double_counts_as_used(self):
+        self.api.fail_create=True;self.signal(1,'AUSDT',dots=2)
+        self.assertIn('AUSDT',self.e.s['trade'])
+        self.assertEqual(self.e.double_slots(),1)
+        self.assertFalse(self.e.s['enabled'])
+    def test_double_cannot_duplicate_same_symbol(self):
+        self.signal(1,'AUSDT')
+        self.e.s['cooldown']['AUSDT']=time.time()-361
+        self.signal(2,'AUSDT',dots=2)
+        self.assertEqual(len(self.api.created),1)
+        self.assertEqual(self.e.double_slots(),0)
 if __name__=='__main__':unittest.main()
