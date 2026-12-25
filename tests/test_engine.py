@@ -147,4 +147,88 @@ class EngineTest(unittest.TestCase):
         e=Engine(self.api,self.store,self.notes.append)
         self.assertEqual(e.s['skip_reasons']['До обновления v3'],4)
         self.assertEqual(e.s['recent_skips'],[])
+    def test_manual_flat_cancels_add_and_counts_actual_pnl(self):
+        self.signal(1);self.e.tick();self.e.tick()
+        t=self.e.s['trade']['AUSDT'];q=self.api.ps['AUSDT']['size']
+        self.api.fill('AUSDT','Sell',q,'10.10','manual',False)
+        self.e.tick()
+        self.assertNotIn(t['avg_link'],self.api.os)
+        self.assertFalse(self.api.os)
+        self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
+        self.assertFalse(self.e.s['trade'])
+        self.assertTrue(self.e.s['closed'][0]['manual_close'])
+        expected=ledger(self.api.ex)[1]
+        self.assertEqual(D(self.e.s['closed'][0]['pnl']),expected)
+        self.assertTrue(self.e.s['enabled'])
+        self.assertEqual(len([x for x in self.notes if 'Закрыта' in x]),1)
+    def test_history_replay_recovers_old_unconfirmed_entry(self):
+        self.signal(1);t=self.e.s['trade']['AUSDT']
+        q=self.api.ps['AUSDT']['size'];self.api.fill('AUSDT','Sell',q,'10.10','manual',False)
+        for x in self.api.ex:x['execTime']=str(int(time.time()*1000)-300000)
+        t['entered_ms']=int(time.time()*1000)-301000
+        t['entry_sent_ms']=t['entered_ms'];t['exec_until']=int(time.time()*1000)
+        self.e.s['enabled']=False
+        self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
+        self.assertFalse(self.e.s['trade'])
+        self.assertEqual(D(self.e.s['closed'][0]['pnl']),ledger(self.api.ex)[1])
+        self.assertFalse(self.e.s['enabled'])
+        self.assertIn('разрешены',self.e.command('/trade'))
+    def test_missing_link_recovers_by_exchange_order_id(self):
+        self.signal(1);t=self.e.s['trade']['AUSDT'];q=self.api.ps['AUSDT']['size']
+        self.api.hist[t['entry']]['orderId']='exchange-entry'
+        self.api.ex[0]['orderId']='exchange-entry';self.api.ex[0]['orderLinkId']=''
+        self.api.fill('AUSDT','Sell',q,'10.10','manual',False)
+        self.api.executions_for_order=lambda s,oid,start,end:[x for x in self.api.ex if x.get('orderId')==oid]
+        self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
+        self.assertFalse(self.e.s['trade'])
+        self.assertEqual(D(self.e.s['closed'][0]['pnl']),ledger(self.api.ex)[1])
+    def test_terminal_entry_aggregate_fallback_actual_fee(self):
+        self.signal(1);t=self.e.s['trade']['AUSDT'];q=self.api.ps['AUSDT']['size']
+        self.api.hist[t['entry']].update(side='Buy',cumExecValue=str(D(q)*10),cumFeeDetail={'USDT':self.api.ex[0]['execFee']})
+        self.api.fill('AUSDT','Sell',q,'10.10','manual',False)
+        expected=ledger(self.api.ex)[1];self.api.ex.pop(0)
+        self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
+        self.assertFalse(self.e.s['trade'])
+        self.assertEqual(D(self.e.s['closed'][0]['pnl']),expected)
+    def test_ambiguous_entry_warning_once_persisted(self):
+        self.api.fail_create=True;self.signal(1);t=self.e.s['trade']['AUSDT']
+        t['entry_sent_ms']-=30000
+        self.e.tick();self.e.last_warn.clear();self.e.tick()
+        self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),1)
+        self.store.close();self.store=Store(self.d.name,'demo-key')
+        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.tick()
+        self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),1)
+        self.assertIn('AUSDT',self.e.s['trade']);self.assertFalse(self.e.s['enabled'])
+    def test_unknown_fee_does_not_invent_pnl(self):
+        self.signal(1);t=self.e.s['trade']['AUSDT'];q=self.api.ps['AUSDT']['size']
+        self.api.hist[t['entry']].update(side='Buy',cumExecValue=str(D(q)*10))
+        self.api.fill('AUSDT','Sell',q,'10.10','manual',False);self.api.ex.pop(0)
+        t['entry_sent_ms']-=30000
+        self.e.tick();self.assertIn('AUSDT',self.e.s['trade'])
+        self.assertFalse(self.e.s['closed'])
+        self.assertFalse(self.e.s['enabled'])
+    def test_late_average_unknown_keeps_slot(self):
+        self.signal(1);self.e.tick();self.e.tick()
+        t=self.e.s['trade']['AUSDT'];q=self.api.ps['AUSDT']['size']
+        self.api.fill('AUSDT','Sell',q,'10.10','manual',False)
+        self.e.tick();self.api.hist.pop(t['avg_link'],None)
+        self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
+        self.assertIn('AUSDT',self.e.s['trade'])
+        self.assertFalse(self.e.s['enabled'])
+    def test_verified_flat_releases_without_fake_pnl(self):
+        self.signal(1);t=self.e.s['trade']['AUSDT'];q=self.api.ps['AUSDT']['size']
+        self.api.fill('AUSDT','Sell',q,'10.10','manual',False);self.api.ex.clear()
+        t['entry_sent_ms']-=30000;t['unresolved_flat_since']=time.time()-61
+        self.e.tick()
+        self.assertFalse(self.e.s['trade'])
+        self.assertFalse(self.e.s['closed'])
+        self.assertEqual(len(self.e.s['unreconciled_closed']),1)
+        self.assertIn('PnL не сверен: 1',self.e.command('/stats'))
+        self.assertFalse(self.e.s['enabled'])
+    def test_unverified_flat_never_releases(self):
+        self.api.fail_create=True;self.signal(1);t=self.e.s['trade']['AUSDT']
+        t['entry_sent_ms']-=30000;t['unresolved_flat_since']=time.time()-61
+        self.e.tick()
+        self.assertIn('AUSDT',self.e.s['trade'])
+        self.assertFalse(self.e.s['unreconciled_closed'])
 if __name__=='__main__':unittest.main()

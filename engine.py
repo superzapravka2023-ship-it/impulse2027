@@ -15,6 +15,7 @@ class Engine:
         if 'skip_reasons' not in self.s:
             self.s['skip_reasons']={'До обновления v3':self.s['skipped']} if self.s['skipped'] else {}
         self.s.setdefault('recent_skips',[])
+        self.s.setdefault('unreconciled_closed',[])
         self.save()
     def save(self):self.store.save()
     def push(self,msg):
@@ -37,6 +38,15 @@ class Engine:
     def stop(self,reason):
         self.s['enabled']=False;self.ready=False;self.last_error=reason;self.save()
         self.warn('stop:'+reason,reason)
+    def trade_stop(self,t,reason):
+        # Persist the warning across restarts; keep the actual safety pause in effect.
+        self.s['enabled']=False;self.ready=False;self.last_error=reason
+        warned=t.setdefault('reconcile_warnings',[])
+        first=reason not in warned
+        if first:warned.append(reason)
+        self.save()
+        if first:self.push('⚠️ '+reason)
+        else:self.warn('recheck:'+reason,reason,120,silent=True)
     def boot(self):
         a=self.api.account()
         if a.get('marginMode')!='REGULAR_MARGIN':
@@ -142,7 +152,8 @@ class Engine:
              target=None,manual_warning=False)
         self.s['trade'][sig.symbol]=t;self.save()
         try:
-            self.api.create(sig.symbol,sig.side,fmt(qty),link)
+            response=self.api.create(sig.symbol,sig.side,fmt(qty),link)
+            if response.get('orderId'):t['order_ids']={response['orderId']:link}
             t['entry_state']='submitted';self.save()
         except ApiError as e:
             if e.code in (10001,110007,110012,110017,110021,110032,110044,110045,110051,110052,110053,110054,110055,110056,110057,110058,110059,110060,110089,110090):
@@ -163,20 +174,86 @@ class Engine:
                     t['funding'][r['id']]=r
             t['fund_until']=now
         self.funding_at=now;self.save()
-    def sync_exec(self,t,force=False):
+    def collect_exec(self,t,rows,flat=False):
+        # The exchange may omit orderLinkId from an execution. Only bind an
+        # omitted link by an exact orderId previously verified via our own link.
+        ids=t.get('order_ids',{})
+        for raw in rows:
+            if raw.get('symbol')!=t['symbol'] or not raw.get('execId') or int(raw.get('execTime',0))<t['entered_ms']:continue
+            if raw.get('execType') in ('Funding','MovePosition',''):continue
+            if dec(raw.get('execQty'))<=0:continue
+            e=dict(raw);link=e.get('orderLinkId')
+            if not link and e.get('orderId') in ids:
+                link=ids[e['orderId']];e['orderLinkId']=link
+            if link in t['links'] or e.get('execType') in LIQUIDATION:
+                t['executions'][e['execId']]=e
+            else:
+                # A manually closed flat position is normal. Never treat an
+                # unrelated same-side entry as ours; keep the safety stop.
+                if not flat or e.get('side')==t['side']:
+                    self.trade_stop(t,f"{t['symbol']}: обнаружено ручное исполнение; проверьте позицию.")
+                t['executions'][e['execId']]=e
+    def sync_exec(self,t,force=False,flat=False,backfill=False):
         now=int(time.time()*1000)
-        if not force and now-t['exec_until']<4500:return
-        since=max(t['entered_ms'],t['exec_until']-120000)
-        for e in self.api.executions(t['symbol'],since,now):
-            if not e.get('execId') or int(e.get('execTime',0))<t['entered_ms']:continue
-            if e.get('execType') in ('Funding','MovePosition',''):continue
-            if e.get('orderLinkId') in t['links'] or e.get('execType') in LIQUIDATION:
-                t['executions'][e['execId']]=e
-            elif dec(e.get('execQty'))>0:
-                self.stop(f"{t['symbol']}: обнаружено ручное исполнение; проверьте позицию.")
-                # Record it for accurate reconciliation of the dedicated account; never open from it.
-                t['executions'][e['execId']]=e
+        if not backfill and not force and now-t['exec_until']<4500:return
+        since=t['entered_ms'] if backfill else max(t['entered_ms'],t['exec_until']-120000)
+        self.collect_exec(t,self.api.executions(t['symbol'],since,now),flat)
         t['exec_until']=now;self.save()
+    def recover_orders(self,t):
+        # Recover all known order IDs and replay the whole cycle, not merely
+        # the last two minutes; late history otherwise leaves a slot forever.
+        if time.time()-t.get('recovery_at',0)<10:return
+        t['recovery_at']=time.time()
+        ids=t.setdefault('order_ids',{})
+        for link in t['links']:
+            order=self.api.order(t['symbol'],link)
+            if not order or order.get('orderLinkId')!=link or order.get('symbol')!=t['symbol']:continue
+            oid=order.get('orderId')
+            if oid:ids[oid]=link
+            t.setdefault('order_snapshots',{})[link]=order
+        self.sync_exec(t,force=True,flat=True,backfill=True)
+        for oid,link in ids.items():
+            if link not in t['links']:continue
+            rows=self.api.executions_for_order(t['symbol'],oid,t['entered_ms'],int(time.time()*1000))
+            self.collect_exec(t,rows,flat=True)
+        self.save()
+    def flat_executions(self,t):
+        ex=list(t['executions'].values())
+        # A terminal order can prove the complete cumulative execution even
+        # when the execution endpoint has not supplied individual fills.
+        # Use only exchange-provided quantity, value and fee, never estimates.
+        # Keep these aggregate rows ephemeral so delayed fills cannot double count.
+        for link in (t['entry'],t.get('avg_link')):
+            if not link or any(e.get('orderLinkId')==link for e in ex):continue
+            o=t.get('order_snapshots',{}).get(link,{})
+            if o.get('orderStatus') not in TERMINAL or o.get('side')!=t['side']:continue
+            q=dec(o.get('cumExecQty'));value=dec(o.get('cumExecValue'))
+            detail=o.get('cumFeeDetail')
+            fee=detail.get('USDT') if isinstance(detail,dict) and set(detail)=={'USDT'} else (o.get('cumExecFee') if not detail else None)
+            if q<=0 or value<=0 or fee in ('',None):continue
+            ex.append(dict(symbol=t['symbol'],side=t['side'],execQty=fmt(q),execPrice=fmt(value/q),execFee=fmt(fee),orderLinkId=link,execType='Trade'))
+        return ex
+    def release_confirmed_flat(self,t):
+        # Fallback only for a fully flat symbol with every submitted intent
+        # explicitly terminal. Missing PnL is quarantined, not invented.
+        # The operator must press Start again; never silently resume.
+        now=time.time()
+        since=t.setdefault('unresolved_flat_since',now)
+        self.save()
+        if now-since<60 or now-t.get('flat_check_at',0)<10:return False
+        t['flat_check_at']=now;self.save()
+        sym=t['symbol']
+        for link in t['links']:
+            o=self.api.order(sym,link)
+            if not o or o.get('symbol')!=sym or o.get('orderLinkId')!=link or o.get('orderStatus') not in TERMINAL:
+                return False
+        if any(p.get('symbol')==sym for p in self.api.positions()) or any(o.get('symbol')==sym for o in self.api.orders()):
+            t.pop('unresolved_flat_since',None);self.save();return False
+        self.s['enabled']=False;self.ready=False
+        self.s['unreconciled_closed'].append(dict(symbol=sym,closed_at=now,trade=t))
+        self.s['trade'].pop(sym,None);self.save()
+        self.push(f'ℹ️ {sym}: биржа подтвердила отсутствие позиции и активных ордеров; слот освобождён. История PnL неполная, запись сохранена отдельно. Для новых входов нажмите «Старт».')
+        return True
     def cancel(self,t,link):
         if link:self.api.cancel(t['symbol'],link)
     def place_tp(self,t,q,p):
@@ -185,7 +262,8 @@ class Engine:
         t['tp_state']='intent';t['tp_intent_at']=time.time();t['target']=fmt(p)
         self.save()
         try:
-            self.api.create(t['symbol'],'Sell' if t['side']=='Buy' else 'Buy',fmt(q),link,fmt(p),True)
+            response=self.api.create(t['symbol'],'Sell' if t['side']=='Buy' else 'Buy',fmt(q),link,fmt(p),True)
+            if response.get('orderId'):t.setdefault('order_ids',{})[response['orderId']]=link
             t['tp_state']='submitted';self.save()
         except Exception:
             # On uncertain result, don't create a second order until known terminal.
@@ -201,17 +279,27 @@ class Engine:
         link=t['base']+'a'
         t['avg_link']=link;t['links'].append(link);t['avg_state']='intent';self.save()
         try:
-            self.api.create(t['symbol'],t['side'],fmt(q),link,fmt(p),False)
+            response=self.api.create(t['symbol'],t['side'],fmt(q),link,fmt(p),False)
+            if response.get('orderId'):t.setdefault('order_ids',{})[response['orderId']]=link
             t['avg_state']='submitted';self.save()
         except Exception:
             # Never re-submit an average; a timed-out acceptance could already exist.
             self.warn('avg:'+t['symbol'],f"{t['symbol']}: усреднение не подтверждено; повторный ордер запрещён.")
     def manage(self,t,pos,orders):
         sym=t['symbol'];q=dec(pos.get('size')) if pos else ZERO
+        if q==0:
+            exits=[o for o in orders if o.get('orderLinkId')!=t['entry']]
+            if exits:
+                for o in exits:self.cancel(t,o['orderLinkId'])
+                t['settle_since']=0;t.pop('unresolved_flat_since',None);self.save();return
         # Refresh fills when position changes or a pending order exists.
         current_q=dec(t.get('last_q','0'))
-        self.sync_exec(t,force=(q!=current_q or not t['open_notified']))
-        ex=list(t['executions'].values())
+        if q==0 and not any(e.get('orderLinkId')==t['entry'] for e in t['executions'].values()):
+            self.recover_orders(t)
+        self.sync_exec(t,force=(q!=current_q or not t['open_notified']),flat=(q==0))
+        if q==0 and ledger(t['executions'].values())[0]!=0:
+            self.recover_orders(t)
+        ex=self.flat_executions(t) if q==0 else list(t['executions'].values())
         actual,cash,fees,funding=ledger(ex,t['funding'].values())
         t['last_q']=fmt(q);t['cash']=fmt(cash);t['fees']=fmt(fees);t['funding_net']=fmt(funding)
         entry_fills=[x for x in ex if x.get('orderLinkId')==t['entry']]
@@ -228,21 +316,22 @@ class Engine:
                 if o.get('orderLinkId')==t['avg_link']:
                     self.cancel(t,t['avg_link']);t['avg_state']='paused';self.save()
         if q==0:
-            # Cancel resting add first: never leave an orphan add when a position is flat.
-            exits=[o for o in orders if o.get('orderLinkId')!=t['entry']]
-            if exits:
-                for o in exits:self.cancel(t,o['orderLinkId'])
-                t['settle_since']=0;self.save();return
             if entry_live:return
             if not entry_fills:
                 order=self.api.order(sym,t['entry'])
-                if order and order.get('orderStatus') in TERMINAL and dec(order.get('cumExecQty'))==0:
+                if order and order.get('orderStatus') in TERMINAL and order.get('cumExecQty') not in ('',None) and dec(order['cumExecQty'])==0 and not ex and len(t['links'])==1:
                     self.s['trade'].pop(sym,None);self.save();self.push(f'ℹ️ {sym}: вход не исполнен.');return
                 if time.time()*1000-t['entry_sent_ms']>20000:
-                    self.stop(f'{sym}: вход не подтверждён; слот сохранён, проверьте историю Bybit.')
+                    self.trade_stop(t,f'{sym}: вход не подтверждён; слот сохранён, выполняется повторная сверка истории Bybit.')
+                    self.release_confirmed_flat(t)
                 return
             # Wait until fill history reflects flat position. Late average race is reconciled next tick.
-            if actual!=0:return
+            if actual!=0 or any(e.get('side')==t['side'] and e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION for e in ex):
+                if time.time()-t.setdefault('unresolved_flat_since',time.time())>20:
+                    self.trade_stop(t,f'{sym}: закрытие пока не подтверждено историей; слот сохранён.')
+                    self.release_confirmed_flat(t)
+                return
+            t.pop('unresolved_flat_since',None)
             if not t['settle_since']:
                 t['settle_since']=time.time();self.save();return
             if time.time()-t['settle_since']<8:return
@@ -252,19 +341,26 @@ class Engine:
                 order=self.api.order(sym,link)
                 if order and order.get('orderStatus') not in TERMINAL:
                     self.cancel(t,link);t['settle_since']=0;self.save();return
-                if not order and link==t.get('avg_link') and t['avg_state'] in ('intent','submitted'):
-                    self.stop(f'{sym}: статус усреднения неизвестен; слот сохранён.')
+                if not order and link==t.get('avg_link'):
+                    self.trade_stop(t,f'{sym}: статус усреднения неизвестен; слот сохранён.')
                     return
+            # Fresh position and open-order snapshot before retiring the slot.
+            # A late fill of the add may have reopened it during cancellation.
+            if any(p.get('symbol')==sym for p in self.api.positions()) or any(o.get('symbol')==sym for o in self.api.orders()):
+                t['settle_since']=0;self.save();return
             self.sync_funding(force=True)
-            _,cash,fees,funding=ledger(list(t['executions'].values()),t['funding'].values())
+            _,cash,fees,funding=ledger(ex,t['funding'].values())
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
                         averaged=bool(avg_fills),closed_at=time.time(),signal_id=t['signal_id'])
+            manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
+            result['manual_close']=manual
             self.s['closed'].append(result)
             self.s['trade'].pop(sym,None);self.save()
             icon='✅' if cash>0 else '🔻'
-            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nЧистый PnL: {cash:+.4f} USDT\nКомиссии: {fees:.4f} | Funding: {funding:+.4f}")
+            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\n{'Закрытие вручную · ' if manual else ''}Чистый PnL: {cash:+.4f} USDT\nКомиссии: {fees:.4f} | Funding: {funding:+.4f}")
             return
         t['settle_since']=0
+        t.pop('unresolved_flat_since',None)
         if pos.get('side')!=t['side'] or int(pos.get('positionIdx',0))!=0:
             self.stop(f'{sym}: направление/режим не совпадает с сохранённой сделкой.');return
         if pos.get('leverage') not in ('','5','5.0',5,None):
@@ -338,7 +434,7 @@ class Engine:
     def command(self,text):
         if text in ('▶️ Старт','/trade'):
             if not self.live_ok:return '⏳ Канал пока не подключён. Дождитесь уведомления.'
-            try:self.boot()
+            try:self.boot();self.tick()
             except Exception as e:return f'⚠️ Нельзя запустить: {e}'
             if not self.ready or any(not t['open_notified'] for t in self.s['trade'].values()):
                 return '⚠️ Есть несверенная сделка. Проверьте Bybit.'
@@ -372,6 +468,7 @@ class Engine:
                     complete=False;continue
                 floating+=dec(t['cash'])+(q*mark if t['side']=='Buy' else -q*mark)-q*mark*D('.00055')
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
+            if self.s['unreconciled_closed']:note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.s['unreconciled_closed'])} (не включены в итог)."
             return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7"+note
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)

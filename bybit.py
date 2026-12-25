@@ -91,6 +91,13 @@ class Bybit:
             rows+=self.pages('/v5/execution/list',{'category':'linear','symbol':s,'startTime':a,'endTime':z,'limit':100})
             a=z+1
         return rows
+    def executions_for_order(self,s,oid,start,end):
+        rows=[];a=max(0,int(start));end=int(end)
+        while a<=end:
+            z=min(end,a+7*86400000-1000)
+            rows+=self.pages('/v5/execution/list',{'category':'linear','orderId':oid,'startTime':a,'endTime':z,'limit':100})
+            a=z+1
+        return [r for r in rows if r.get('symbol')==s and r.get('orderId')==oid]
     def funding(self,start,end):
         rows=[];a=max(0,int(start));end=int(end)
         while a<=end:
