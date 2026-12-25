@@ -134,8 +134,8 @@ class Engine:
         quote=self.api.ticker(sig.symbol)
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
-        if (ask-bid)/((ask+bid)/2)>D('.0015'):
-            raise ValueError('Спред >0,15%')
+        if (ask-bid)/((ask+bid)/2)>MAX_SPREAD:
+            raise ValueError(f'Спред >{MAX_SPREAD_LABEL}')
         p=ask if sig.side=='Buy' else bid
         qty=qty_for(NOTIONAL,p,step,qdata['minOrderQty'],qdata.get('minNotionalValue','0'),qdata.get('maxMktOrderQty','0'))
         self.api.leverage(sig.symbol)
@@ -438,7 +438,7 @@ class Engine:
             except Exception as e:return f'⚠️ Нельзя запустить: {e}'
             if not self.ready or any(not t['open_notified'] for t in self.s['trade'].values()):
                 return '⚠️ Есть несверенная сделка. Проверьте Bybit.'
-            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 слотов · {COOLDOWN_MINUTES} минут · $0,30.'
+            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 слотов · {COOLDOWN_MINUTES} минут · спред ≤{MAX_SPREAD_LABEL} · $0,30.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
@@ -473,8 +473,8 @@ class Engine:
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7\nВход только 🟢/🔴 один кружок, ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера."
-            if reasons:msg+='\n\nПричины пропусков:\n'+reasons
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7\nВход только 🟢/🔴 один кружок, ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера.\nДействующий лимит спреда: ≤{MAX_SPREAD_LABEL}."
+            if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · {COOLDOWN_MINUTES} мин\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций · $100 + $100\nЦель +$0,30 net · {COOLDOWN_MINUTES} мин · спред ≤{MAX_SPREAD_LABEL}\nУправление кнопками ниже."
