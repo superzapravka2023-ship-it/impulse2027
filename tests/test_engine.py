@@ -6,14 +6,14 @@ from bybit import DEMO_URL
 class Fake:
     def __init__(self):
         self.ps={};self.os={};self.hist={};self.ex=[];self.counter=0;self.created=[];self.fund=[]
-        self.account_mode='REGULAR_MARGIN';self.fail_create=False
+        self.account_mode='REGULAR_MARGIN';self.fail_create=False;self.quote=dict(bid1Price='10',ask1Price='10.001',lastPrice='10');self.stop_created=[];self.stop_amends=[];self.market_exits=[]
     def account(self):return {'marginMode':self.account_mode}
     def wallet(self):return {'wallet':'1300','equity':'1300','available':None}
     def positions(self):return list(self.ps.values())
     def orders(self):return list(self.os.values())
     def order(self,s,l):return self.os.get(l,self.hist.get(l))
     def instrument(self,s):return {'status':'Trading','contractType':'LinearPerpetual','settleCoin':'USDT','priceFilter':{'tickSize':'.001'},'lotSizeFilter':{'qtyStep':'.001','minOrderQty':'.001','minNotionalValue':'5','maxMktOrderQty':'10000','maxOrderQty':'10000'}}
-    def ticker(self,s):return dict(bid1Price='10',ask1Price='10.001')
+    def ticker(self,s):return self.quote
     def leverage(self,s):pass
     def fee(self,s):return D('.0002'),D('.00055'),True
     def create(self,s,side,qty,link,price=None,reduce=False):
@@ -35,6 +35,19 @@ class Fake:
             q=D(old['size'])-qty
             if q==0:self.ps.pop(s)
             else:old['size']=str(q)
+    def protective_stop(self,s,side,qty,link,trigger):
+        self.stop_created.append((s,side,qty,link,trigger))
+        self.os[link]=dict(symbol=s,side=side,qty=qty,leavesQty=qty,cumExecQty='0',triggerPrice=trigger,
+            orderLinkId=link,orderStatus='Untriggered',reduceOnly=True,closeOnTrigger=True)
+        return {'orderId':'exchange-'+link}
+    def amend_stop(self,s,link,qty,trigger):
+        self.stop_amends.append((s,link,qty,trigger))
+        self.os[link].update(qty=qty,leavesQty=qty,triggerPrice=trigger)
+        return {'orderId':'exchange-'+link}
+    def market_exit(self,s,side,qty,link):
+        self.market_exits.append((s,side,qty,link))
+        if s in self.ps:self.fill(s,side,qty,self.quote['bid1Price' if side=='Sell' else 'ask1Price'],link,False)
+        return {'orderId':'exchange-'+link}
     def cancel(self,s,link):
         o=self.os.pop(link,None)
         if o:self.hist[link]={**o,'orderStatus':'Cancelled'}
@@ -244,7 +257,7 @@ class EngineTest(unittest.TestCase):
         self.assertIn('Пауза по тикеру <15 мин: 136',msg)
         self.assertIn('Пауза по тикеру <7 мин: 12',msg)
         self.assertIn('Спред >0,15%: 12',msg)
-        self.assertIn('Действующий лимит спреда: ≤0,20%',msg)
+        self.assertIn('Фильтр спреда выключен',msg)
         self.assertIn('Пауза по тикеру <6 мин: 1',msg)
         self.assertIn('≥6 мин',msg)
         self.assertIn('6 минут',self.e.command('/trade'))
@@ -257,11 +270,11 @@ class EngineTest(unittest.TestCase):
         self.api.ticker=lambda s:dict(bid1Price='99.90',ask1Price='100.10')
         self.signal(1)
         self.assertEqual(len(self.api.created),1)
-    def test_spread_above_limit_rejected(self):
-        self.api.ticker=lambda s:dict(bid1Price='99.899',ask1Price='100.101')
+    def test_wide_spread_is_not_filtered(self):
+        self.api.ticker=lambda s:dict(bid1Price='98',ask1Price='102')
         self.signal(1)
-        self.assertEqual(len(self.api.created),0)
-        self.assertIn('Спред >0,20%: 1',self.e.command('/signals'))
+        self.assertEqual(len(self.api.created),1)
+        self.assertNotIn('Спред >0,20%: 1',self.e.command('/signals'))
     def test_double_and_single_share_pool(self):
         self.signal(1,'AUSDT',dots=2);self.signal(2,'BUSDT',dots=2)
         self.assertEqual(self.e.double_slots(),1)
@@ -324,4 +337,81 @@ class EngineTest(unittest.TestCase):
         self.signal(2,'AUSDT',dots=2)
         self.assertEqual(len(self.api.created),1)
         self.assertEqual(self.e.double_slots(),0)
+
+    def set_price(self,bid,ask,last=None):
+        self.api.quote=dict(bid1Price=str(bid),ask1Price=str(ask),lastPrice=str(last if last is not None else bid))
+    def opened(self,side='Buy'):
+        self.signal(1,side=side);self.e.tick();self.e.tick()
+        return self.e.s['trade']['AUSDT']
+    def test_v8_final_target_is_80(self):
+        t=self.opened();tp=self.api.os[t['tp_links'][0]]
+        q=D(tp['qty']);self.assertGreaterEqual(exit_net(q,'Buy',D(t['cash']),D(tp['price']),D(t['maker'])),D('.80'))
+        self.assertFalse(self.api.stop_created)
+    def test_long_ladder_and_no_duplicate(self):
+        t=self.opened();self.set_price('10.054','10.055');self.e.tick()
+        self.assertEqual(D(t['floor_goal']),D('.30'));self.assertEqual(D(t['confirmed_floor']),ZERO)
+        self.assertNotIn(t['avg_link'],self.api.os)
+        self.assertEqual(len(self.api.stop_created),1)
+        first=t['stop_link'];self.e.tick();self.assertEqual(D(t['confirmed_floor']),D('.30'))
+        old=D(self.api.os[first]['triggerPrice'])
+        self.assertEqual(self.api.os[first]['side'],'Sell');self.assertTrue(self.api.os[first]['reduceOnly'])
+        self.set_price('10.074','10.075');self.e.tick();self.e.tick()
+        self.assertEqual(D(t['confirmed_floor']),D('.50'));self.assertGreater(D(self.api.os[first]['triggerPrice']),old)
+        self.assertEqual(len(self.api.stop_created),1);self.assertEqual(t['stop_link'],first)
+        self.set_price('10.065','10.066');self.e.tick();self.assertEqual(D(t['confirmed_floor']),D('.50'))
+        self.assertEqual(len(self.api.stop_created),1)
+    def test_short_ladder_direction(self):
+        t=self.opened('Sell');self.set_price('9.944','9.945','9.945');self.e.tick();self.e.tick()
+        first=t['stop_link'];old=D(self.api.os[first]['triggerPrice'])
+        self.assertEqual(D(t['confirmed_floor']),D('.30'));self.assertEqual(self.api.os[first]['side'],'Buy')
+        self.set_price('9.924','9.925','9.925');self.e.tick();self.e.tick()
+        self.assertEqual(D(t['confirmed_floor']),D('.50'));self.assertLess(D(self.api.os[first]['triggerPrice']),old)
+    def test_pause_and_restart_preserve_confirmed_stop(self):
+        t=self.opened();self.set_price('10.054','10.055');self.e.tick();self.e.tick()
+        link=t['stop_link'];self.e.command('/pause')
+        self.assertIn(link,self.api.os)
+        self.store.close();self.store=Store(self.d.name,'demo-key')
+        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.tick()
+        self.assertEqual(self.e.s['trade']['AUSDT']['stop_link'],link);self.assertEqual(len(self.api.stop_created),1)
+    def test_stop_fill_cancels_tp_and_records_result(self):
+        t=self.opened();self.set_price('10.054','10.055');self.e.tick();self.e.tick()
+        st=self.api.os[t['stop_link']]
+        p=D(st['triggerPrice'])*(1-STOP_SLIP)
+        self.api.fill('AUSDT','Sell',st['qty'],str(p),st['orderLinkId'],False)
+        self.e.tick();self.assertFalse(self.api.os)
+        self.e.tick();t['settle_since']=time.time()-10;self.e.tick()
+        self.assertFalse(self.e.s['trade']);self.assertTrue(self.e.s['closed'][0]['protective_exit'])
+        self.assertEqual(self.e.s['closed'][0]['strategy_version'],8)
+        self.assertGreaterEqual(D(self.e.s['closed'][0]['pnl']),D('.30')-D('.00000001'))
+    def test_unknown_stop_not_repeated(self):
+        t=self.opened()
+        def fail(*args):self.api.stop_created.append(args);raise RuntimeError('timeout')
+        self.api.protective_stop=fail
+        self.set_price('10.054','10.055');self.e.tick();self.e.tick()
+        self.assertEqual(len(self.api.stop_created),1);self.assertFalse(self.e.s['enabled'])
+        self.assertTrue(t['stop_link']);self.assertEqual(D(t['confirmed_floor']),ZERO)
+    def test_missed_trigger_market_fallback_only_after_terminal(self):
+        t=self.opened();self.set_price('10.054','10.055');self.e.tick();self.e.tick()
+        link=t['stop_link'];self.api.cancel('AUSDT',link)
+        self.set_price('10.020','10.021');self.e.tick()
+        self.assertEqual(len(self.api.market_exits),1);self.assertNotIn('AUSDT',self.api.ps)
+        self.assertEqual(len(self.api.stop_created),1)
+    def test_legacy_v7_position_no_ladder(self):
+        t=self.opened();t.pop('strategy_version');self.set_price('10.074','10.075');self.e.tick()
+        self.assertFalse(self.api.stop_created)
+        self.assertEqual(D(t.get('floor_goal','0')),ZERO)
+    def test_wide_spread_uses_executable_quote_not_mid_for_activation(self):
+        t=self.opened();self.set_price('10.01','10.10','10.09');self.e.tick()
+        self.assertFalse(self.api.stop_created);self.assertEqual(D(t['floor_goal']),ZERO)
+    def test_protection_recalculated_after_add(self):
+        t=self.opened();a=self.api.os[t['avg_link']]
+        self.api.fill('AUSDT','Buy',a['qty'],a['price'],a['orderLinkId'])
+        self.e.tick()
+        q=D(self.api.ps['AUSDT']['size']);cash=D(t['cash'])
+        px=exit_price(q,'Buy',cash,D('.00055'),D(t['tick']),D('.45'))
+        self.set_price(px,px+D('.001'));self.e.tick();self.e.tick()
+        stop=self.api.os[t['stop_link']]
+        self.assertEqual(D(stop['qty']),q)
+        self.assertGreaterEqual(exit_net(q,'Buy',cash,D(stop['triggerPrice'])*(1-STOP_SLIP),D('.00055')),D('.30'))
+
 if __name__=='__main__':unittest.main()

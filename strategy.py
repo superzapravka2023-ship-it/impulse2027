@@ -13,8 +13,11 @@ MAX_DOUBLE_POSITIONS=1
 IMPULSE_RANGES={1:(D("3"),D("5")),2:(D("5"),D("7"))}
 COOLDOWN_SECONDS=6*60
 COOLDOWN_MINUTES=COOLDOWN_SECONDS//60
-MAX_SPREAD=D(".0020")
-MAX_SPREAD_LABEL=f"{MAX_SPREAD*100:.2f}".replace(".",",")+"%"
+FINAL_TARGET=D('.80')
+LOCK_LEVELS=(D('.30'),D('.50'))
+ACTIVATION_GAP=D('.10')
+STOP_SLIP=D('.0005')
+STOP_CUSHION=D('.02')
 AVERAGE_MOVE=D('0.02')
 SOURCE='Impulse_ITradingBot'
 PATTERN=re.compile(r'([🟢🔴](?:[\s\ufe0f]*[🟢🔴])*)[\s\ufe0f]+([^\W_]+USDT)\s+(up|down)\s+to\s+([+-]?\d+(?:\.\d+)?)%',re.I)
@@ -79,14 +82,14 @@ def average_price(initial,side,tick):
     p=dec(initial)*(1-AVERAGE_MOVE if side=='Buy' else 1+AVERAGE_MOVE)
     return floor_step(p,tick) if side=='Buy' else ceil_step(p,tick)
 
-def exit_price(qty,side,cash,fee,tick):
+def exit_price(qty,side,cash,fee,tick,target=TARGET):
     # cash: sum of all executed signed cashflows incl. fees and funding so far.
     # Future sale receives q*p*(1-fee), buy pays q*p*(1+fee).
     q,fee,cash=dec(qty),dec(fee),dec(cash)
     if q<=0 or not ZERO<=fee<D('.01'): raise ValueError('Invalid exit inputs')
     if side=='Buy':
-        return ceil_step((TARGET-cash)/(q*(1-fee)),tick)
-    return floor_step((cash-TARGET)/(q*(1+fee)),tick)
+        return ceil_step((dec(target)-cash)/(q*(1-fee)),tick)
+    return floor_step((cash-dec(target))/(q*(1+fee)),tick)
 
 def ledger(executions, funding=()):
     signed_qty=ZERO;cash=ZERO;fees=ZERO
@@ -99,3 +102,30 @@ def ledger(executions, funding=()):
         cash-=fee;fees+=fee
     f=sum((dec(x.get('funding')) for x in funding),ZERO)
     return signed_qty,cash+f,fees,f
+
+def exit_net(qty,side,cash,price,fee):
+    q,c,p,f=map(dec,(qty,cash,price,fee))
+    return c+q*p*(1-f) if side=='Buy' else c-q*p*(1+f)
+
+def protection_price(qty,side,cash,taker,tick,floor):
+    # Trigger compensates estimated taker fee and adverse 0.05% market execution.
+    # Rounding is toward more protection, never toward less.
+    q,c,f,k,g=map(dec,(qty,cash,taker,tick,floor))
+    if q<=0 or k<=0 or f<ZERO or f>=D('.01'):raise ValueError('Invalid protection inputs')
+    if side=='Buy':return ceil_step((g-c)/(q*(1-f)*(1-STOP_SLIP)),k)
+    return floor_step((c-g)/(q*(1+f)*(1+STOP_SLIP)),k)
+
+def eligible_lock(qty,side,cash,taker,tick,bid,ask,last):
+    # Activation uses the immediately executable side, not theoretical mid/mark.
+    # A stop must also sit strictly behind last traded price and have $0.02
+    # extra room beyond the modeled fill at the stop.
+    q,c,f,k,b,a,l=map(dec,(qty,cash,taker,tick,bid,ask,last))
+    if not (q>0 and b>0 and a>=b and l>0):return ZERO
+    touch=b if side=='Buy' else a
+    net=exit_net(q,side,c,touch,f)
+    est=exit_net(q,side,c,touch*(1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP),f)
+    for floor in reversed(LOCK_LEVELS):
+        trigger=protection_price(q,side,c,f,k,floor)
+        valid=(trigger+k<=l and trigger+k<=b) if side=='Buy' else (trigger-k>=l and trigger-k>=a)
+        if trigger>0 and valid and net>=floor+ACTIVATION_GAP and est>=floor+STOP_CUSHION:return floor
+    return ZERO

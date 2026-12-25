@@ -131,7 +131,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        outgoing.put('🤖 Impulse DEMO Cross подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
+        outgoing.put('🤖 Impulse DEMO V8 Cross подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e))
     next_tick=0;last_err=0
@@ -147,7 +147,7 @@ def run():
                         engine.set_live(evt[1])
                         if old!=evt[1]:
                             outgoing.put(('📡 Канал подключён. ' if evt[1] else '⚠️ Связь с каналом потеряна; входы блокируются. ')+
-                                         ('Новые входы разрешены.' if evt[1] and store.data['enabled'] and engine.ready else 'Текущие тейки обслуживаются.'))
+                                         ('Новые входы разрешены.' if evt[1] and store.data['enabled'] and engine.ready else 'Текущие тейки и защита обслуживаются.'))
                     elif evt[0]=='command':
                         outgoing.put(engine.command(evt[1]))
                 if time.monotonic()>=next_tick:

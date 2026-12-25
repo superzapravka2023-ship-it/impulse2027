@@ -79,6 +79,22 @@ class Bybit:
         p.update({'timeInForce':'IOC','slippageToleranceType':'Percent','slippageTolerance':'0.10'} if price is None else
                  {'timeInForce':'PostOnly','price':str(price)})
         return self.call('/v5/order/create',p,True)
+    def protective_stop(self,s,side,qty,link,trigger):
+        # Conditional market order, exchange-hosted; slippageTolerance is unsupported on conditional orders.
+        # Both flags are required to protect against reversal if the TP races the stop.
+        return self.call('/v5/order/create',{'category':'linear','symbol':s,'side':side,'qty':str(qty),
+            'orderLinkId':link,'positionIdx':0,'reduceOnly':True,'closeOnTrigger':True,'orderType':'Market',
+            'triggerPrice':str(trigger),'triggerDirection':2 if side=='Sell' else 1,'triggerBy':'LastPrice','timeInForce':'IOC'},True)
+    def amend_stop(self,s,link,qty,trigger):
+        # ACK alone is not evidence that the trigger changed.
+        return self.call('/v5/order/amend',{'category':'linear','symbol':s,'orderLinkId':link,
+            'qty':str(qty),'triggerPrice':str(trigger)},True)
+    def market_exit(self,s,side,qty,link):
+        # Protective emergency exit, only after previous conditional order is terminal.
+        # No entry slippage limit here: a market exit may slip substantially.
+        return self.call('/v5/order/create',{'category':'linear','symbol':s,'side':side,'qty':str(qty),
+            'orderLinkId':link,'positionIdx':0,'reduceOnly':True,'closeOnTrigger':True,
+            'orderType':'Market','timeInForce':'IOC'},True)
     def cancel(self,s,link):
         return self.call('/v5/order/cancel',{'category':'linear','symbol':s,'orderLinkId':link},True,allow=(110001,110008,110010))
     def amend(self,s,link,qty,price):

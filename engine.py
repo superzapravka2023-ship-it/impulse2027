@@ -16,6 +16,9 @@ class Engine:
             self.s['skip_reasons']={'До обновления v3':self.s['skipped']} if self.s['skipped'] else {}
         self.s.setdefault('recent_skips',[])
         self.s.setdefault('unreconciled_closed',[])
+        if self.s.get('engine_version')!=8:
+            # Require explicit Start after switching releases; preserve all history and resting orders.
+            self.s['engine_version']=8;self.s['enabled']=False
         self.save()
     def save(self):self.store.save()
     def push(self,msg):
@@ -139,8 +142,6 @@ class Engine:
         quote=self.api.ticker(sig.symbol)
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
-        if (ask-bid)/((ask+bid)/2)>MAX_SPREAD:
-            raise ValueError(f'Спред >{MAX_SPREAD_LABEL}')
         p=ask if sig.side=='Buy' else bid
         qty=qty_for(NOTIONAL,p,step,qdata['minOrderQty'],qdata.get('minNotionalValue','0'),qdata.get('maxMktOrderQty','0'))
         self.api.leverage(sig.symbol)
@@ -154,7 +155,8 @@ class Engine:
              maxlimit=str(qdata.get('maxOrderQty','0')),maker=str(maker),fee_verified=verified,
              executions={},funding={},exec_until=0,avg_link=None,avg_state='none',avg_notified=False,
              tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
-             target=None,manual_warning=False)
+             target=None,manual_warning=False,strategy_version=8,taker=str(max(taker,D('.00055'))),
+             stop_links=[],stop_seq=0,stop_link=None,floor_goal='0',confirmed_floor='0',stop_state='none')
         self.s['trade'][sig.symbol]=t;self.save()
         try:
             response=self.api.create(sig.symbol,sig.side,fmt(qty),link)
@@ -290,6 +292,103 @@ class Engine:
         except Exception:
             # Never re-submit an average; a timed-out acceptance could already exist.
             self.warn('avg:'+t['symbol'],f"{t['symbol']}: усреднение не подтверждено; повторный ордер запрещён.")
+    def profit_protection(self,t,q,cash,quote,orders):
+        # One persisted conditional order per cycle. Never cancel a working stop
+        # just to replace it: amend it in place. A market fallback is permitted
+        # only when the preceding stop is known terminal or never submitted.
+        if t.get('strategy_version',7)!=8:return False
+        sym=t['symbol'];side=t['side'];opposite='Sell' if side=='Buy' else 'Buy'
+        bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'));last=dec(quote.get('lastPrice'))
+        if not (bid>0 and ask>=bid and last>0):
+            return bool(t.get('stop_exit_pending'))
+        tick=dec(t['tick']);taker=dec(t.get('taker','.00055'))
+        floor=max(dec(t.get('floor_goal')),eligible_lock(q,side,cash,taker,tick,bid,ask,last))
+        if floor<=0:return False
+        if floor>dec(t.get('floor_goal')):
+            t['floor_goal']=fmt(floor);self.save()
+        # Once a profit floor is requested, no new averaging. Cancel any
+        # still-open add; the next reconciliation handles a partial/racing fill.
+        if t.get('avg_link') and any(o.get('orderLinkId')==t['avg_link'] for o in orders):
+            try:self.cancel(t,t['avg_link']);t['avg_state']='protected';self.save()
+            except Exception:self.warn('protect-add:'+sym,f'{sym}: не подтверждена отмена усреднения при защите прибыли.')
+        target=protection_price(q,side,cash,taker,tick,floor)
+        if target<=0:
+            self.trade_stop(t,f'{sym}: защитная цена некорректна; проверьте позицию.');return True
+        active=t.get('stop_link')
+        live=next((o for o in orders if o.get('orderLinkId')==active),None) if active else None
+        if active and not live:
+            live=self.api.order(sym,active)
+            if not live:
+                if time.time()-t.get('stop_intent_at',0)>12:
+                    self.trade_stop(t,f'{sym}: защитный ордер не найден; новые входы остановлены, проверьте Bybit.')
+                return bool(t.get('stop_exit_pending'))
+        if live:
+            if live.get('symbol')!=sym or live.get('orderLinkId')!=active:
+                self.trade_stop(t,f'{sym}: ответ защитного ордера не соответствует позиции.');return True
+            oid=live.get('orderId')
+            if oid:t.setdefault('order_ids',{})[oid]=active
+            status=live.get('orderStatus')
+            if status not in TERMINAL:
+                # Triggered / New / partial market: let Bybit complete it;
+                # never submit a competing fallback before terminal history.
+                if status!='Untriggered':
+                    t['stop_exit_pending']=True;t['stop_state']='triggered';self.save();return True
+                old=dec(live.get('triggerPrice'));leaves=dec(live.get('leavesQty') or live.get('qty'))
+                if old<=0 or live.get('side')!=opposite or str(live.get('reduceOnly')).lower()!='true' or str(live.get('closeOnTrigger')).lower()!='true':
+                    self.trade_stop(t,f'{sym}: параметры защитного ордера не подтверждены.');return True
+                meets=(old>=target if side=='Buy' else old<=target) and leaves==q
+                if meets:
+                    t['stop_state']='live';t['stop_price']=fmt(old)
+                    t.pop('stop_amend_at',None)
+                    if floor>dec(t.get('confirmed_floor')):
+                        t['confirmed_floor']=fmt(floor);self.save()
+                        self.push(f'🛡 DEMO | {sym}: защита +{floor:.2f} USDT подтверждена биржей. Триггер {fmt(old)}. Исполнение по рынку, сумма не гарантирована.')
+                    self.save();return False
+                # Preserve the more protective existing price, even if fees
+                # or partial exits would justify loosening it.
+                target=max(old,target) if side=='Buy' else min(old,target)
+                safe=(target+tick<=last and target+tick<=bid) if side=='Buy' else (target-tick>=last and target-tick>=ask)
+                if not safe:
+                    self.warn('protect-touch:'+sym,f'{sym}: рынок уже близко к защитному триггеру; действующий стоп оставлен без отмены.',30,silent=True)
+                    return False
+                if time.time()-t.get('stop_amend_at',0)<2:return False
+                t['stop_amend_at']=time.time();self.save()
+                try:self.api.amend_stop(sym,active,fmt(q),fmt(target))
+                except Exception:self.warn('protect-amend:'+sym,f'{sym}: перенос защиты не подтверждён, прежний стоп не отменён.',30)
+                return False
+            # A terminal order may have partially filled. Never wait for the
+            # price to recover after a protective exit started.
+            if status=='Filled' or dec(live.get('cumExecQty'))>0 or t.get('stop_state') in ('triggered','market'):
+                t['stop_exit_pending']=True
+            t['stop_link']=None;t['stop_state']='terminal';self.save()
+        safe=(target+tick<=last and target+tick<=bid) if side=='Buy' else (target-tick>=last and target-tick>=ask)
+        # After a requested activation, if price reversed before placement,
+        # a reduce-only market exit honors protection intent as closely as possible.
+        market=bool(t.get('stop_exit_pending')) or not safe
+        if market:
+            if time.time()-t.get('stop_market_at',0)<2:return True
+            if t.get('stop_market_attempts',0)>=3:
+                self.trade_stop(t,f'{sym}: остаток защитного выхода не закрыт после трёх попыток; проверьте позицию.')
+                return True
+            t['stop_market_at']=time.time();t['stop_market_attempts']=t.get('stop_market_attempts',0)+1
+        t['stop_seq']=t.get('stop_seq',0)+1;link=t['base']+'s'+str(t['stop_seq'])
+        t.setdefault('stop_links',[]).append(link);t['links'].append(link)
+        t['stop_link']=link;t['stop_state']='market' if market else 'intent'
+        t['stop_intent_at']=time.time();t['stop_exit_pending']=market
+        self.save()
+        try:
+            res=self.api.market_exit(sym,opposite,fmt(q),link) if market else self.api.protective_stop(sym,opposite,fmt(q),link,fmt(target))
+            if res.get('orderId'):t.setdefault('order_ids',{})[res['orderId']]=link
+            if not market:t['stop_state']='submitted'
+            self.save()
+        except ApiError as e:
+            if not market and e.code in (110092,110093):
+                # Definitive invalid trigger direction: no exchange order created.
+                t['links'].remove(link);t['stop_links'].remove(link);t['stop_link']=None
+                t['stop_state']='terminal';self.save()
+            else:self.trade_stop(t,f'{sym}: защитный ордер не подтверждён ({e.code}); сверка по ID.')
+        except Exception:self.trade_stop(t,f'{sym}: защитный ордер не подтверждён; сверка по ID.')
+        return market
     def manage(self,t,pos,orders):
         sym=t['symbol'];q=dec(pos.get('size')) if pos else ZERO
         if q==0:
@@ -346,8 +445,8 @@ class Engine:
                 order=self.api.order(sym,link)
                 if order and order.get('orderStatus') not in TERMINAL:
                     self.cancel(t,link);t['settle_since']=0;self.save();return
-                if not order and link==t.get('avg_link'):
-                    self.trade_stop(t,f'{sym}: статус усреднения неизвестен; слот сохранён.')
+                if not order and (link==t.get('avg_link') or link in t.get('stop_links',[])):
+                    self.trade_stop(t,f'{sym}: статус усреднения или защитного ордера неизвестен; слот сохранён.')
                     return
             # Fresh position and open-order snapshot before retiring the slot.
             # A late fill of the add may have reopened it during cancellation.
@@ -356,13 +455,15 @@ class Engine:
             self.sync_funding(force=True)
             _,cash,fees,funding=ledger(ex,t['funding'].values())
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
-                        averaged=bool(avg_fills),closed_at=time.time(),signal_id=t['signal_id'],circles=t.get('circles',1))
+                        averaged=bool(avg_fills),closed_at=time.time(),signal_id=t['signal_id'],circles=t.get('circles',1),
+                        strategy_version=t.get('strategy_version',7),floor_goal=t.get('floor_goal','0'),
+                        protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
             self.s['closed'].append(result)
             self.s['trade'].pop(sym,None);self.save()
             icon='✅' if cash>0 else '🔻'
-            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\n{'Закрытие вручную · ' if manual else ''}Чистый PnL: {cash:+.4f} USDT\nКружков: {t.get('circles',1)}\nКомиссии: {fees:.4f} | Funding: {funding:+.4f}")
+            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\n{'Закрытие вручную · ' if manual else ''}Чистый PnL: {cash:+.4f} USDT\nКружков: {t.get('circles',1)} · V{t.get('strategy_version',7)}\n{'Защитный выход · ' if result['protective_exit'] else ''}Комиссии: {fees:.4f} | Funding: {funding:+.4f}")
             return
         t['settle_since']=0
         t.pop('unresolved_flat_since',None)
@@ -384,9 +485,11 @@ class Engine:
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
-        target=exit_price(q,t['side'],cash,t['maker'],t['tick'])
+        cycle_target=FINAL_TARGET if t.get('strategy_version',7)==8 else TARGET
         quote=self.api.ticker(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0:return
+        if self.profit_protection(t,q,cash,quote,orders):return
+        target=exit_price(q,t['side'],cash,t['maker'],t['tick'],cycle_target)
         # If target is already marketable, keep PostOnly and quote at / beyond touch.
         target=ceil_step(max(target,ask,bid+dec(t['tick'])),t['tick']) if t['side']=='Buy' else floor_step(min(target,bid,ask-dec(t['tick'])),t['tick'])
         if target<=0:return
@@ -399,7 +502,7 @@ class Engine:
             # Amend only if remaining size or theoretical TP has materially changed.
             # Avoid chasing the top-of-book each time if the existing limit is already
             # at the theoretical target and unchanged position size.
-            needed=exit_price(q,t['side'],cash,t['maker'],t['tick'])
+            needed=exit_price(q,t['side'],cash,t['maker'],t['tick'],cycle_target)
             old=dec(order['price'])
             target_bad=(old<needed if t['side']=='Buy' else old>needed)
             unchanged_position=dec(order.get('leavesQty'))==q
@@ -408,7 +511,7 @@ class Engine:
                 total=q+dec(order.get('cumExecQty'))
                 try:self.api.amend(sym,order['orderLinkId'],fmt(total),fmt(target));t['target']=fmt(target);t['theoretical']=fmt(needed)
                 except Exception:self.warn('amend:'+sym,f'{sym}: тейк не изменён, повторная сверка.')
-            if t['avg_state']=='none' and t['initial'] and self.s['enabled']:
+            if t['avg_state']=='none' and t['initial'] and self.s['enabled'] and not dec(t.get('floor_goal')):
                 self.place_average(t,bid,ask)
         else:
             # Confirm preceding order terminal before new TP. Unknown => wait/pause.
@@ -419,7 +522,7 @@ class Engine:
                         self.stop(f'{sym}: предыдущий тейк не найден, проверьте вручную.')
                     return
                 if prev.get('orderStatus') not in TERMINAL:return
-            t['theoretical']=fmt(exit_price(q,t['side'],cash,t['maker'],t['tick']))
+            t['theoretical']=fmt(exit_price(q,t['side'],cash,t['maker'],t['tick'],cycle_target))
             self.place_tp(t,q,target)
         self.save()
     def tick(self):
@@ -443,7 +546,7 @@ class Engine:
             except Exception as e:return f'⚠️ Нельзя запустить: {e}'
             if not self.ready or any(not t['open_notified'] for t in self.s['trade'].values()):
                 return '⚠️ Есть несверенная сделка. Проверьте Bybit.'
-            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · спред ≤{MAX_SPREAD_LABEL} · $0,30.'
+            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · фильтр спреда выключен · лестница $0,30 / $0,50 / $0,80.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
@@ -451,7 +554,7 @@ class Engine:
                 if t['avg_link'] and t['avg_state'] in ('intent','submitted'):
                     try:self.cancel(t,t['avg_link']);t['avg_state']='paused'
                     except Exception:pass
-            self.save();return '⏸ Новые входы остановлены. Тейки открытых позиций продолжают обслуживаться. Отменяю ожидающие усреднения.'
+            self.save();return '⏸ Новые входы остановлены. Тейки и защита открытых позиций продолжают обслуживаться. Отменяю ожидающие усреднения.'
         if text in ('💰 Баланс','/balance'):
             w=self.api.wallet()
             return f"💰 DEMO BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНачальная маржа при 7 двойных входах ≈ $280 без комиссий. Cross использует общий баланс; это не предел потерь."
@@ -461,7 +564,7 @@ class Engine:
             lines=[]
             for p in pos:
                 sym=p['symbol'];t=self.s['trade'].get(sym)
-                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {t.get('target') if t else 'сторонняя позиция'}")
+                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {t.get('target') if t else 'сторонняя позиция'}\nЗащита подтверждена: {t.get('confirmed_floor','0') if t else '—'} USDT · запрос {t.get('floor_goal','0') if t else '—'} · {t.get('stop_state','нет') if t else '—'}")
             return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)
         if text in ('📊 Статистика','/stats'):
             cl=self.s['closed'];n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
@@ -475,14 +578,17 @@ class Engine:
             doubles=[x for x in cl if x.get('circles',1)==2]
             double_pnl=sum((dec(x['pnl']) for x in doubles),ZERO)
             by_signal=f'\n1 кружок (закрыто): {n-len(doubles)} · PnL {pnl-double_pnl:+.4f} USDT\n2 кружка (закрыто): {len(doubles)} · PnL {double_pnl:+.4f} USDT'
+            v8=[x for x in cl if x.get('strategy_version')==8]
+            v8pnl=sum((dec(x['pnl']) for x in v8),ZERO)
+            by_signal+=f'\nV8 (закрыто): {len(v8)} · PnL {v8pnl:+.4f} USDT · защитных выходов {sum(bool(x.get("protective_exit")) for x in v8)}'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             if self.s['unreconciled_closed']:note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.s['unreconciled_closed'])} (не включены в итог)."
-            return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
+            return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых (не учитывает открытый минус): {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nДействующий лимит спреда: ≤{MAX_SPREAD_LABEL}."
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nФильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%."
             if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO v7 · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nЦель +$0,30 net · {COOLDOWN_MINUTES} мин · спред ≤{MAX_SPREAD_LABEL}\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO v8 · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nЛестница $0,30 → $0,50 → $0,80 · {COOLDOWN_MINUTES} мин · спред без фильтра\nУправление кнопками ниже."
