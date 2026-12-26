@@ -1,5 +1,6 @@
 """Single-owner execution engine: persisted reservations, exchange reconciliation, DEMO only."""
 import time,logging
+from decimal import InvalidOperation
 from datetime import datetime,timezone,timedelta
 from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
 from strategy import *
@@ -208,6 +209,18 @@ class Engine:
         qdata=ins['lotSizeFilter'];tick=dec(ins['priceFilter']['tickSize'])
         step=dec(qdata['qtyStep'])
         quote=self.api.ticker(sig.symbol)
+        # Use the existing market snapshot: no extra REST call or sleep.
+        # This gate is only for new entries and the permitted retry, never
+        # for managing/averaging/exiting existing positions.
+        raw_turnover=quote.get('turnover24h')
+        try:
+            turnover=D(str(raw_turnover))
+        except (InvalidOperation, ValueError, TypeError):
+            self.skip('Нет корректного оборота 24ч',sig);return
+        if not turnover.is_finite() or turnover<ZERO:
+            self.skip('Нет корректного оборота 24ч',sig);return
+        if turnover<MIN_TURNOVER_24H:
+            self.skip('Оборот 24ч <1 млн USDT',sig,f'{str(turnover)[:60]} USDT');return
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
         p=ask if sig.side=='Buy' else bid
@@ -887,7 +900,7 @@ class Engine:
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nФильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Аварийный стоп −39 USDT на цикл; фактический итог может отличаться."
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nОборот 24ч ≥1 млн USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Аварийный стоп −39 USDT на цикл; фактический итог может отличаться."
             msg+='\n'+self.status_lines()
             rc=self.s['retry_counts']
             msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
@@ -895,4 +908,4 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO V10.1 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$39 · лестница до $10 · {COOLDOWN_MINUTES} мин · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V10.2 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$39 · лестница до $10 · {COOLDOWN_MINUTES} мин · оборот ≥1 млн USDT/24ч · спред без фильтра\nУправление кнопками ниже."

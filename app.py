@@ -134,7 +134,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V10.1 Cross: ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V10.2 Cross: ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e))
     next_tick=0;last_err=0

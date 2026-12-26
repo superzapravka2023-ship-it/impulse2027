@@ -6,7 +6,7 @@ from bybit import DEMO_URL
 class Fake:
     def __init__(self):
         self.ps={};self.os={};self.hist={};self.ex=[];self.counter=0;self.created=[];self.fund=[]
-        self.account_mode='REGULAR_MARGIN';self.fail_create=False;self.quote=dict(bid1Price='10',ask1Price='10.001',lastPrice='10');self.stop_created=[];self.stop_amends=[];self.market_exits=[]
+        self.account_mode='REGULAR_MARGIN';self.fail_create=False;self.quote=dict(turnover24h='2000000',bid1Price='10',ask1Price='10.001',lastPrice='10');self.stop_created=[];self.stop_amends=[];self.market_exits=[]
     def account(self):return {'marginMode':self.account_mode}
     def wallet(self):return {'wallet':'1300','equity':'1300','available':None}
     def positions(self):return list(self.ps.values())
@@ -264,17 +264,57 @@ class EngineTest(unittest.TestCase):
         self.assertIn('Пауза по тикеру <6 мин: 1',msg)
         self.assertIn('≥6 мин',msg)
         self.assertIn('6 минут',self.e.command('/trade'))
+    def test_turnover_exact_minimum_allowed(self):
+        self.api.quote['turnover24h']='1000000'
+        self.signal(1)
+        self.assertEqual(len(self.api.created),1)
+        self.assertIn('Оборот 24ч ≥1 млн',self.e.command('/signals'))
+    def test_turnover_just_below_minimum_rejected(self):
+        self.api.quote['turnover24h']='999999.9999'
+        self.api.leverage=lambda s:self.fail('must not set leverage for rejected entry')
+        with self.assertLogs('impulse',level='INFO') as logs:self.signal(1)
+        self.assertEqual(len(self.api.created),0)
+        self.assertFalse(self.e.s['trade']);self.assertFalse(self.e.s['retry_pending'])
+        self.assertFalse(self.notes)
+        self.assertIn('Оборот 24ч <1 млн USDT: 1',self.e.command('/signals'))
+        self.assertTrue(any('Оборот 24ч <1 млн USDT' in l for l in logs.output))
+    def test_turnover_missing_malformed_nonfinite_rejected(self):
+        for i,value in enumerate((None,'','abc','NaN','Infinity','-1',True),1):
+            self.api.quote['turnover24h']=value
+            self.signal(i,f'T{i}USDT')
+        self.api.quote.pop('turnover24h',None);self.signal(9,'MISSINGUSDT')
+        self.assertEqual(len(self.api.created),0)
+        self.assertFalse(self.e.s['trade']);self.assertFalse(self.notes)
+        self.assertEqual(self.e.s['skip_reasons']['Нет корректного оборота 24ч'],8)
+    def test_turnover_filter_uses_single_entry_quote(self):
+        count=[];quote=self.api.quote.copy()
+        self.api.ticker=lambda s:(count.append(s) or quote)
+        self.signal(1)
+        self.assertEqual(count,['AUSDT'])
+        self.assertEqual(len(self.api.created),1)
+    def test_ongoing_position_remains_managed_below_turnover(self):
+        self.signal(1);self.e.tick();self.e.tick()
+        t=self.e.s['trade']['AUSDT']
+        self.assertTrue(t['risk_ready'])
+        old=t['stop_link'];avg=t['avg_link']
+        self.api.quote['turnover24h']='1'
+        self.e.tick()
+        self.assertEqual(t['stop_link'],old)
+        self.assertIn(old,self.api.os)
+        self.assertIn(avg,self.api.os)
+        self.assertTrue(self.e.s['enabled'])
+        self.assertEqual(self.e.s['skip_reasons'].get('Оборот 24ч <1 млн USDT',0),0)
     def test_spread_new_band_admitted(self):
         # 0.18% spread (midpoint 100), previously rejected by 0.15% threshold.
-        self.api.ticker=lambda s:dict(bid1Price='99.91',ask1Price='100.09')
+        self.api.ticker=lambda s:dict(turnover24h='2000000',bid1Price='99.91',ask1Price='100.09')
         self.signal(1)
         self.assertEqual(len(self.api.created),1)
     def test_spread_exact_limit_admitted(self):
-        self.api.ticker=lambda s:dict(bid1Price='99.90',ask1Price='100.10')
+        self.api.ticker=lambda s:dict(turnover24h='2000000',bid1Price='99.90',ask1Price='100.10')
         self.signal(1)
         self.assertEqual(len(self.api.created),1)
     def test_wide_spread_is_not_filtered(self):
-        self.api.ticker=lambda s:dict(bid1Price='98',ask1Price='102')
+        self.api.ticker=lambda s:dict(turnover24h='2000000',bid1Price='98',ask1Price='102')
         self.signal(1)
         self.assertEqual(len(self.api.created),1)
         self.assertNotIn('Спред >0,20%: 1',self.e.command('/signals'))
@@ -342,7 +382,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.e.double_slots(),0)
 
     def set_price(self,bid,ask,last=None):
-        self.api.quote=dict(bid1Price=str(bid),ask1Price=str(ask),lastPrice=str(last if last is not None else bid))
+        self.api.quote=dict(turnover24h='2000000',bid1Price=str(bid),ask1Price=str(ask),lastPrice=str(last if last is not None else bid))
     def opened(self,side='Buy'):
         self.signal(1,side=side);self.e.tick();self.e.tick()
         return self.e.s['trade']['AUSDT']

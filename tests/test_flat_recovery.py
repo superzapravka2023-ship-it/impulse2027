@@ -20,11 +20,11 @@ class FlatRecoveryTest(unittest.TestCase):
         t=self.open()
         # First hard stop confirmed. Move to +.30, which cancels add, then
         # old conditional becomes terminal and a market protection is attempted.
-        self.api.quote=dict(bid1Price='10.054',ask1Price='10.055',lastPrice='10.054')
+        self.api.quote=dict(turnover24h='2000000',bid1Price='10.054',ask1Price='10.055',lastPrice='10.054')
         self.e.tick();self.e.tick()
         old=t['stop_link'];self.assertEqual(D(t['confirmed_floor']),D('.30'))
         self.api.cancel('IDOLUSDT',old)
-        self.api.quote=dict(bid1Price='10.02',ask1Price='10.021',lastPrice='10.02')
+        self.api.quote=dict(turnover24h='2000000',bid1Price='10.02',ask1Price='10.021',lastPrice='10.02')
         def close_then_reject(sym,side,qty,link):
             # TP gets filled while stale position snapshot is still in manage().
             tp=t['tp_links'][0];o=self.api.os[tp]

@@ -32,6 +32,18 @@ class V10Tests(unittest.TestCase):
         self.assertNotEqual(t['entry'],old);self.assertEqual(self.e.s['retry_counts']['filled'],1)
         self.assertEqual(len(self.notes),1);self.assertIn('повторный вход',self.notes[0])
         self.assertFalse(self.e.s['retry_pending'])
+    def test_retry_rechecks_turnover_and_does_not_allow_third(self):
+        self.zero()
+        self.api.create=self.original
+        self.api.quote['turnover24h']='999999'
+        self.signal(2)
+        self.assertEqual(len(self.api.created),1)
+        self.assertFalse(self.e.s['retry_pending'])
+        self.assertEqual(self.e.s['skip_reasons']['Оборот 24ч <1 млн USDT'],1)
+        self.api.quote['turnover24h']='2000000'
+        self.signal(3)
+        self.assertEqual(len(self.api.created),1)
+        self.assertFalse(self.notes)
     def test_retry_zero_no_third(self):
         self.zero();self.signal(2);self.e.tick();self.signal(3)
         self.assertEqual(len(self.api.created),2);self.assertFalse(self.e.s['retry_pending'])
@@ -80,8 +92,8 @@ class V10Tests(unittest.TestCase):
         return self.e.s['trade']['AUSDT']
     def set_quote_for_net(self,t,net):
         p=exit_price(D(t['last_q']),t['side'],D(t['cash']),D('.00055'),D(t['tick']),D(net))
-        if t['side']=='Buy':self.api.quote=dict(bid1Price=str(p),ask1Price=str(p+D('.001')),lastPrice=str(p))
-        else:self.api.quote=dict(bid1Price=str(p-D('.001')),ask1Price=str(p),lastPrice=str(p))
+        if t['side']=='Buy':self.api.quote=dict(turnover24h='2000000',bid1Price=str(p),ask1Price=str(p+D('.001')),lastPrice=str(p))
+        else:self.api.quote=dict(turnover24h='2000000',bid1Price=str(p-D('.001')),ask1Price=str(p),lastPrice=str(p))
     def finish(self,t,link,price,market=False):
         q=self.api.ps[t['symbol']]['size'];self.api.fill(t['symbol'],'Sell' if t['side']=='Buy' else 'Buy',q,str(price),link,not market)
         self.e.tick();self.e.tick();t['settle_since']=time.time()-10;self.e.tick()

@@ -6,6 +6,7 @@ import re, hashlib
 D = Decimal
 ZERO=D('0')
 NOTIONAL=D('100')
+MIN_TURNOVER_24H=D('1000000') # USDT perpetual quote turnover at entry
 TARGET=D('0.30')
 LEVERAGE=5
 MAX_POSITIONS=7
