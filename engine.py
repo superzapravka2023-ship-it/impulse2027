@@ -332,6 +332,57 @@ class Engine:
         self.s['trade'].pop(sym,None);self.save()
         self.push(f'ℹ️ {sym}: биржа подтвердила отсутствие позиции и активных ордеров; слот освобождён. История PnL неполная, запись сохранена отдельно. Для новых входов нажмите «Старт».')
         return True
+    def confirm_flat_missing_reduce(self,t,links):
+        # Recovery for a stale reduce-only intent (for example an order
+        # rejected with 110017 after TP closed the position). Never infer an
+        # entry/average cancellation or skip an acknowledged protective order.
+        sym=t['symbol'];now=time.time();links=sorted(set(links))
+        known=set(t.get('order_ids',{}).values())
+        snapshots=t.get('order_snapshots',{})
+        executions=list(t['executions'].values())
+        eligible=(len(links)==1 and links[0]==t.get('stop_link')
+                  and links[0] in t.get('stop_links',[])
+                  and t.get('stop_state') in ('intent','market')
+                  and links[0] not in known and links[0] not in snapshots
+                  and not any(e.get('orderLinkId')==links[0] for e in executions)
+                  and now-t.get('stop_intent_at',now)>=60)
+        if not eligible:
+            t.pop('flat_reduce_proof',None);self.save();return False
+        proof=t.get('flat_reduce_proof')
+        if proof and proof.get('links')==links and now-proof['last']<15:return False
+        try:
+            if any(p.get('symbol')==sym for p in self.api.positions()) or any(o.get('symbol')==sym for o in self.api.orders()):
+                t.pop('flat_reduce_proof',None);self.save();return False
+            # Verify fresh complete execution history; a positive entry and
+            # opposite fills must balance exactly to zero. No unknown same-side
+            # execution can be treated as part of the owned position.
+            self.sync_exec(t,force=True,flat=True,backfill=True)
+            ex=self.flat_executions(t);actual,*_=ledger(ex,t['funding'].values())
+            if (actual!=ZERO or not any(e.get('orderLinkId')==t['entry'] and dec(e.get('execQty'))>ZERO for e in ex)
+                or not any(e.get('side')!=t['side'] and dec(e.get('execQty'))>ZERO for e in ex)
+                or any(e.get('side')==t['side'] and e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION for e in ex)
+                or any(e.get('orderLinkId') in links for e in ex)):
+                t.pop('flat_reduce_proof',None);self.save();return False
+            # Exact link, not cancel-all. A successful no-op (not found)
+            # plus repeated absence provides additional evidence. No risk of
+            # opening exposure: this intent was always reduce-only.
+            if not proof or proof.get('links')!=links:
+                for link in links:self.cancel(t,link)
+                proof=dict(links=links,first=now,last=now,checks=0)
+            for link in links:
+                if self.api.order(sym,link) is not None:
+                    t.pop('flat_reduce_proof',None);self.save();return False
+            if any(p.get('symbol')==sym for p in self.api.positions()) or any(o.get('symbol')==sym for o in self.api.orders()):
+                t.pop('flat_reduce_proof',None);self.save();return False
+        except Exception:
+            t.pop('flat_reduce_proof',None);self.save();raise
+        proof['checks']+=1;proof['last']=now;t['flat_reduce_proof']=proof;self.save()
+        LOG.info('FLAT_REDUCE_CHECK %s link=%s checks=%s/3',sym,links[0],proof['checks'])
+        if proof['checks']<3 or now-proof['first']<30:return False
+        # Do not allow a new cycle for this symbol immediately after release.
+        # The existing normal six-minute cooldown remains enforced.
+        self.s['cooldown'][sym]=max(now,self.s['cooldown'].get(sym,0));self.save()
+        return True
     def cancel(self,t,link):
         if link:self.api.cancel(t['symbol'],link)
     def place_tp(self,t,q,p):
@@ -404,6 +455,15 @@ class Engine:
         if active and not live:
             live=self.api.order(sym,active)
             if not live:
+                rejected=t.get('explicit_reduce_rejects',{}).get(active)
+                if rejected and rejected.get('code')==110017 and time.time()-rejected['time']>2 and t.get('reduce_reject_count',0)<3:
+                    positions=self.api.positions();active_orders=self.api.orders()
+                    actual=next((p for p in positions if p.get('symbol')==sym and p.get('side')==side and int(p.get('positionIdx',0))==0),None)
+                    if actual and dec(actual.get('size'))==q and not any(o.get('orderLinkId')==active for o in active_orders):
+                        # A new attempt is possible next tick only. Never
+                        # forget the previous link; flat cleanup still checks it.
+                        t['stop_link']=None;t['stop_state']='terminal';self.save()
+                        return True
                 if time.time()-t.get('stop_intent_at',0)>12:
                     self.trade_stop(t,f'{sym}: защитный ордер не найден; новые входы остановлены, проверьте Bybit.')
                 return bool(t.get('stop_exit_pending'))
@@ -484,6 +544,9 @@ class Engine:
                 self.trade_stop(t,f'{sym}: остаток защитного выхода не закрыт после трёх попыток; проверьте позицию.')
                 return True
             t['stop_market_at']=time.time();t['stop_market_attempts']=t.get('stop_market_attempts',0)+1
+        if t.get('reduce_reject_count',0)>=3:
+            self.trade_stop(t,f'{sym}: три отказа ReduceOnly 110017; требуется проверка позиции на Bybit.')
+            return True
         t['stop_seq']=t.get('stop_seq',0)+1;link=t['base']+'s'+str(t['stop_seq'])
         t.setdefault('stop_links',[]).append(link);t['links'].append(link)
         t['stop_link']=link;t['stop_state']='market' if market else 'intent'
@@ -495,7 +558,12 @@ class Engine:
             if not market:t['stop_state']='submitted'
             self.save()
         except ApiError as e:
-            if not market and e.code in (110092,110093):
+            if e.code==110017:
+                t.setdefault('explicit_reduce_rejects',{})[link]=dict(code=e.code,time=time.time())
+                t['reduce_reject_count']=t.get('reduce_reject_count',0)+1
+                self.save()
+                self.trade_stop(t,f'{sym}: защитный ReduceOnly отклонён (110017); проверяю актуальный объём и отсутствие ордера.')
+            elif not market and e.code in (110092,110093):
                 # Definitive invalid trigger direction: no exchange order created.
                 t['links'].remove(link);t['stop_links'].remove(link);t['stop_link']=None
                 t['stop_state']='terminal';self.save()
@@ -504,6 +572,8 @@ class Engine:
         return market
     def manage(self,t,pos,orders):
         sym=t['symbol'];q=dec(pos.get('size')) if pos else ZERO
+        if q>0 or orders:
+            if t.pop('flat_reduce_proof',None):self.save()
         if q==0:
             exits=[o for o in orders if o.get('orderLinkId')!=t['entry']]
             if exits:
@@ -555,6 +625,7 @@ class Engine:
                 return
             # Wait until fill history reflects flat position. Late average race is reconciled next tick.
             if actual!=0 or any(e.get('side')==t['side'] and e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION for e in ex):
+                t.pop('flat_reduce_proof',None)
                 if time.time()-t.setdefault('unresolved_flat_since',time.time())>20:
                     self.trade_stop(t,f'{sym}: закрытие пока не подтверждено историей; слот сохранён.')
                     self.release_confirmed_flat(t)
@@ -564,18 +635,48 @@ class Engine:
                 t['settle_since']=time.time();self.save();return
             if time.time()-t['settle_since']<8:return
             # Verify every intent, including an average which may have been accepted asynchronously.
+            missing_reduce=[];explicit_missing=[]
             for link in t['links']:
                 if link==t['entry']:continue
                 order=self.api.order(sym,link)
+                if order and (order.get('symbol')!=sym or order.get('orderLinkId')!=link):
+                    t.pop('flat_reduce_proof',None);self.trade_stop(t,f'{sym}: ответ истории ордера не соответствует ID.');return
                 if order and order.get('orderStatus') not in TERMINAL:
-                    self.cancel(t,link);t['settle_since']=0;self.save();return
+                    self.cancel(t,link);t['settle_since']=0;t.pop('flat_reduce_proof',None);self.save();return
                 if not order and (link==t.get('avg_link') or link in t.get('stop_links',[])):
-                    self.trade_stop(t,f'{sym}: статус усреднения или защитного ордера неизвестен; слот сохранён.')
+                    rejected=t.get('explicit_reduce_rejects',{}).get(link)
+                    if rejected and rejected.get('code')==110017 and link in t.get('stop_links',[]) and link not in set(t.get('order_ids',{}).values()) and not any(e.get('orderLinkId')==link for e in ex):
+                        explicit_missing.append(link);continue
+                    if link in t.get('stop_links',[]):
+                        missing_reduce.append(link);continue
+                    t.pop('flat_reduce_proof',None)
+                    self.trade_stop(t,f'{sym}: статус усреднения неизвестен; слот сохранён.')
                     return
+            recovered=False
+            if missing_reduce:
+                self.trade_stop(t,f'{sym}: статус защитного ордера неизвестен; проверяю закрытие и отсутствие reduce-only заявки.')
+                if not self.confirm_flat_missing_reduce(t,missing_reduce):return
+                # Re-read the ledger after full-history verification.
+                ex=self.flat_executions(t)
+                actual,*_=ledger(ex,t['funding'].values())
+                if actual!=ZERO:return
+                entry_fills=[x for x in ex if x.get('orderLinkId')==t['entry']]
+                avg_fills=[x for x in ex if t['avg_link'] and x.get('orderLinkId')==t['avg_link']]
+                recovered=True
+            if explicit_missing:
+                # These exact requests received a definitive API rejection,
+                # not transport timeout. Require a fresh execution snapshot.
+                self.sync_exec(t,force=True,flat=True,backfill=True);ex=self.flat_executions(t)
+                actual,*_=ledger(ex,t['funding'].values())
+                if actual!=ZERO or any(e.get('orderLinkId') in explicit_missing for e in ex):return
+                if any(e.get('side')==t['side'] and e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION for e in ex):return
+                entry_fills=[x for x in ex if x.get('orderLinkId')==t['entry']]
+                avg_fills=[x for x in ex if t['avg_link'] and x.get('orderLinkId')==t['avg_link']]
+                recovered=True
             # Fresh position and open-order snapshot before retiring the slot.
             # A late fill of the add may have reopened it during cancellation.
             if any(p.get('symbol')==sym for p in self.api.positions()) or any(o.get('symbol')==sym for o in self.api.orders()):
-                t['settle_since']=0;self.save();return
+                t['settle_since']=0;t.pop('flat_reduce_proof',None);self.save();return
             self.sync_funding(force=True)
             _,cash,fees,funding=ledger(ex,t['funding'].values())
             exit_exec=[e for e in ex if e.get('side')!=t['side']]
@@ -591,6 +692,12 @@ class Engine:
             result['manual_close']=manual
             self.s['closed'].append(result)
             self.s['trade'].pop(sym,None);self.save()
+            if recovered:
+                self.s['cooldown'][sym]=max(time.time(),self.s['cooldown'].get(sym,0))
+                # The safety pause stays in force; an explicit Start is needed.
+                self.s['enabled']=False;self.ready=False
+                if self.last_error.startswith(sym+':'):self.last_error=''
+                self.push(f'✅ {sym}: закрытие подтверждено полным журналом исполнений и отсутствием позиции/ордера. Слот освобождён. Нажмите «Старт» после проверки остальных стопов.')
             hard_stop=result['protective_exit'] and dec(t.get('floor_goal'))<=ZERO and cash<ZERO
             result['hard_stop_exit']=hard_stop;self.save()
             direction='LONG' if t['side']=='Buy' else 'SHORT'
@@ -713,7 +820,9 @@ class Engine:
         if self.last_error:lines.append('⚠️ '+str(self.last_error)[:250])
         if self.s['technical_events']:
             # Prefer the newest warning over routine protection confirmations.
-            ev=next((ev for ev in reversed(self.s['technical_events']) if ev['message'].startswith('⚠️')),self.s['technical_events'][-1])
+            ev=self.s['technical_events'][-1]
+            if self.last_error:
+                ev=next((ev for ev in reversed(self.s['technical_events']) if ev['message'].startswith('⚠️')),ev)
             lines.append('Последнее предупреждение/событие '+datetime.fromtimestamp(ev['time'],MINSK).strftime('%H:%M:%S')+': '+ev['message'])
         return '\n'.join(lines)
     def period_stats(self,closed,now=None):
@@ -786,4 +895,4 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO V10 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$39 · лестница до $10 · {COOLDOWN_MINUTES} мин · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V10.1 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$39 · лестница до $10 · {COOLDOWN_MINUTES} мин · спред без фильтра\nУправление кнопками ниже."
