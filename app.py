@@ -131,7 +131,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        outgoing.put('🤖 Impulse DEMO V8 Cross подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
+        outgoing.put('🤖 Impulse DEMO V9 Cross подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e))
     next_tick=0;last_err=0

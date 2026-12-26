@@ -43,3 +43,13 @@ class ProtectionApiTests(unittest.TestCase):
         self.assertEqual(eligible_lock('20','Buy',cash,'.00055','.0001',p,p+D('.001'),p),0)
         p=(D('.45')-D(cash))/(D('20')*(1-D('.00055')))
         self.assertEqual(eligible_lock('20','Buy',cash,'.00055','.0001',p,p+D('.001'),p),D('.30'))
+
+    def test_loss_floor_net_after_assumed_slippage(self):
+        from strategy import LOSS_FLOOR,LOSS_BUDGET
+        self.assertEqual(LOSS_FLOOR,D('-39'));self.assertEqual(LOSS_BUDGET,D('-40'))
+        for qty,cash in [('10','-100.055'),('20','-200.18')]:
+            for side in ('Buy','Sell'):
+                c=D(cash) if side=='Buy' else -D(cash)-D('.20')
+                p=protection_price(qty,side,c,'.00055','.0001',LOSS_FLOOR)
+                fill=p*(1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP)
+                self.assertGreaterEqual(exit_net(qty,side,c,fill,'.00055'),LOSS_FLOOR)
