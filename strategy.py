@@ -13,10 +13,13 @@ MAX_DOUBLE_POSITIONS=1
 IMPULSE_RANGES={1:(D("3"),D("5")),2:(D("5"),D("7"))}
 COOLDOWN_SECONDS=6*60
 COOLDOWN_MINUTES=COOLDOWN_SECONDS//60
-FINAL_TARGET=D('.80')
+FINAL_TARGET=D('.80') # retained for V8/V9 cycles
+V10_FINAL_TARGET=D('10.00')
+RETRY_WINDOW_SECONDS=60
 LOSS_FLOOR=D('-39') # net target, $1 reserve to approximate -$40
 LOSS_BUDGET=D('-40')
-LOCK_LEVELS=(D('.30'),D('.50'))
+LOCK_LEVELS=(D('.30'),D('.50')) # retained for V8/V9 cycles
+V10_LOCK_LEVELS=LOCK_LEVELS+(D('.80'),D('1.00'))+tuple(D(i)/2 for i in range(3,20))
 ACTIVATION_GAP=D('.10')
 STOP_SLIP=D('.0005')
 STOP_CUSHION=D('.02')
@@ -117,7 +120,7 @@ def protection_price(qty,side,cash,taker,tick,floor):
     if side=='Buy':return ceil_step((g-c)/(q*(1-f)*(1-STOP_SLIP)),k)
     return floor_step((c-g)/(q*(1+f)*(1+STOP_SLIP)),k)
 
-def eligible_lock(qty,side,cash,taker,tick,bid,ask,last):
+def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS):
     # Activation uses the immediately executable side, not theoretical mid/mark.
     # A stop must also sit strictly behind last traded price and have $0.02
     # extra room beyond the modeled fill at the stop.
@@ -126,7 +129,7 @@ def eligible_lock(qty,side,cash,taker,tick,bid,ask,last):
     touch=b if side=='Buy' else a
     net=exit_net(q,side,c,touch,f)
     est=exit_net(q,side,c,touch*(1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP),f)
-    for floor in reversed(LOCK_LEVELS):
+    for floor in reversed(levels):
         trigger=protection_price(q,side,c,f,k,floor)
         valid=(trigger+k<=l and trigger+k<=b) if side=='Buy' else (trigger-k>=l and trigger-k>=a)
         if trigger>0 and valid and net>=floor+ACTIVATION_GAP and est>=floor+STOP_CUSHION:return floor

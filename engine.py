@@ -1,10 +1,15 @@
 """Single-owner execution engine: persisted reservations, exchange reconciliation, DEMO only."""
 import time,logging
+from datetime import datetime,timezone,timedelta
+from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
 from strategy import *
 from bybit import ApiError
 
 LOG=logging.getLogger('impulse')
 TERMINAL={'Filled','Cancelled','Rejected','Deactivated','PartiallyFilledCanceled'}
+ZERO_FILL_TERMINAL={'Cancelled','Rejected','Deactivated','PartiallyFilledCanceled'}
+try:MINSK=ZoneInfo('Europe/Minsk')
+except ZoneInfoNotFoundError:MINSK=timezone(timedelta(hours=3))
 LIQUIDATION={'BustTrade','AdlTrade','Delivery','Settle'}
 class Engine:
     def __init__(self,api,store,notify,max_age=12):
@@ -16,20 +21,31 @@ class Engine:
             self.s['skip_reasons']={'До обновления v3':self.s['skipped']} if self.s['skipped'] else {}
         self.s.setdefault('recent_skips',[])
         self.s.setdefault('unreconciled_closed',[])
-        if self.s.get('engine_version')!=9:
+        self.s.setdefault('technical_events',[])
+        self.s.setdefault('retry_counts',{'available':0,'attempts':0,'zero_fill':0,'filled':0})
+        # No pending retry can cross a process restart or channel reconnection.
+        self.s['retry_pending']={}
+        if self.s.get('engine_version')!=10:
             # Keep the existing pause/start preference; block new entries until
             # all existing owned cycles have been reconciled and protected.
-            self.s['engine_version']=9
+            self.s['engine_version']=10
             self.s['v9_migration_pending']=bool(self.s['trade'])
             for t in self.s['trade'].values():
-                t['risk_version']=9;t['risk_ready']=False;t['v9_migrated_at']=time.time()
+                t.setdefault('risk_version',9);t['risk_ready']=False;t['v9_migrated_at']=time.time()
                 t.setdefault('stop_links',[]);t.setdefault('stop_seq',0);t.setdefault('stop_link',None)
                 t.setdefault('floor_goal','0');t.setdefault('confirmed_floor','0');t.setdefault('stop_state','none')
                 t.setdefault('taker','.00055')
         self.save()
     def save(self):self.store.save()
-    def push(self,msg):
+    def push(self,msg,kind=None):
+        # Only confirmed trade events are unsolicited Telegram messages.
+        # All operational events remain visible in the Railway log.
         LOG.info('%s',msg)
+        if kind not in ('entry','take','stop'):
+            self.s['technical_events'].append(dict(time=time.time(),message=str(msg)[:350]))
+            self.s['technical_events']=self.s['technical_events'][-20:]
+            self.save()
+            return
         try:self.notify(msg)
         except Exception:LOG.warning('Notification queue failed')
     def warn(self,key,msg,interval=120,silent=False):
@@ -46,11 +62,11 @@ class Engine:
         LOG.info('SIGNAL SKIP %s: %s %s (msg %s)',sig.symbol,reason,detail or '',sig.message_id)
         self.save()
     def stop(self,reason):
-        self.s['enabled']=False;self.ready=False;self.last_error=reason;self.save()
+        self.s['enabled']=False;self.ready=False;self.last_error=reason;self.s['retry_pending'].clear();self.save()
         self.warn('stop:'+reason,reason)
     def trade_stop(self,t,reason):
         # Persist the warning across restarts; keep the actual safety pause in effect.
-        self.s['enabled']=False;self.ready=False;self.last_error=reason
+        self.s['enabled']=False;self.ready=False;self.last_error=reason;self.s['retry_pending'].clear()
         warned=t.setdefault('reconcile_warnings',[])
         first=reason not in warned
         if first:warned.append(reason)
@@ -87,6 +103,30 @@ class Engine:
         return sum(t.get('circles',1)==2 for t in self.s['trade'].values())
     def set_live(self,value):
         self.live_ok=value
+        if not value and self.s['retry_pending']:
+            self.s['retry_pending'].clear();self.save()
+    @staticmethod
+    def confirmed_zero(order,symbol,link):
+        # Never accept an ambiguous/inconsistent status or absent quantity.
+        return bool(order and order.get('symbol')==symbol and order.get('orderLinkId')==link
+                    and order.get('orderStatus') in ZERO_FILL_TERMINAL
+                    and order.get('cumExecQty') not in ('',None) and dec(order['cumExecQty'])==ZERO)
+    def release_zero_fill(self,t,order):
+        sym=t['symbol'];link=t['entry']
+        if not self.confirmed_zero(order,sym,link):return False
+        # Require a fresh complete snapshot in addition to terminal order history.
+        if any(x.get('symbol')==sym for x in self.api.positions()) or any(x.get('symbol')==sym for x in self.api.orders()):
+            return False
+        now=time.time();retry=bool(t.get('is_retry'))
+        if retry:self.s['retry_counts']['zero_fill']+=1
+        elif t.get('strategy_version',7)>=10 and self.s['enabled'] and self.live_ok and 0<=now-t.get('signal_epoch',0)<=RETRY_WINDOW_SECONDS:
+            self.s['retry_pending'][sym]=dict(side=t['side'],epoch=t['signal_epoch'],message_id=t['signal_id'],entry=link)
+            self.s['retry_counts']['available']+=1
+        self.s['trade'].pop(sym,None)
+        self.s['entry_unfilled']=self.s.get('entry_unfilled',0)+1
+        self.save()
+        self.push(f"ℹ️ {sym}: вход не исполнен. status={order.get('orderStatus')} cancelType={str(order.get('cancelType') or '-')[:100]} rejectReason={str(order.get('rejectReason') or '-')[:100]} executed=0; retry={'да' if retry else 'нет'} (msg {t['signal_id']})")
+        return True
     def handle_message(self,message_id,epoch,text,warm=False):
         # Telegram message IDs in the configured channel are monotonically increasing.
         if message_id<=self.s['last_message']:return
@@ -102,17 +142,30 @@ class Engine:
                 self.skip('Не один или два кружка',sig);continue
             if not impulse_valid(sig):
                 self.skip('Импульс вне диапазона 3–5%' if sig.circles==1 else 'Импульс вне диапазона 5–7%',sig);continue
-            if prev is not None and sig.epoch-prev<COOLDOWN_SECONDS:
+            # Only the next fresh eligible same-direction signal after an
+            # explicitly confirmed zero-fill is allowed to bypass cooldown.
+            pending=self.s['retry_pending'].get(sig.symbol)
+            fresh=-2<=time.time()-sig.epoch<=self.max_age
+            retry=None
+            if pending:
+                elapsed=sig.epoch-pending['epoch']
+                if elapsed>RETRY_WINDOW_SECONDS or time.time()-pending['epoch']>RETRY_WINDOW_SECONDS+2:
+                    self.s['retry_pending'].pop(sig.symbol,None);self.save()
+                elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and sig.side==pending['side']:
+                    retry=pending
+                    # Consume before any check or external operation. No third try.
+                    self.s['retry_pending'].pop(sig.symbol,None);self.save()
+            if prev is not None and sig.epoch-prev<COOLDOWN_SECONDS and retry is None:
                 self.skip(f'Пауза по тикеру <{COOLDOWN_MINUTES} мин',sig,f'{max(0,sig.epoch-prev)/60:.1f} мин');continue
-            if not (-2<=time.time()-sig.epoch<=self.max_age):
+            if not fresh:
                 self.skip('Устаревший сигнал',sig);continue
             if not self.s['enabled']:
                 self.skip('Торговля на паузе',sig);continue
             if self.s.get('v9_migration_pending'):
-                self.skip('V9: сверка стопов открытых позиций',sig);continue
+                self.skip('V10: сверка стопов открытых позиций',sig);continue
             if not self.live_ok or not self.ready:
                 self.skip('Нет связи или сверки',sig);continue
-            try:self.enter(sig)
+            try:self.enter(sig,retry)
             except ValueError as e:
                 self.skip(str(e),sig)
             except ApiError as e:
@@ -123,8 +176,9 @@ class Engine:
                 self.warn('entry:'+sig.symbol,f'{sig.symbol}: ошибка подготовки входа ({type(e).__name__}).',120)
         cutoff=time.time()-7*86400
         self.s['cooldown']={k:v for k,v in self.s['cooldown'].items() if v>cutoff}
+        self.s['retry_pending']={k:v for k,v in self.s['retry_pending'].items() if time.time()-v['epoch']<=RETRY_WINDOW_SECONDS+2}
         self.save()
-    def enter(self,sig):
+    def enter(self,sig,retry=None):
         if sig.symbol in self.s['trade']:
             self.skip('Позиция по тикеру уже существует',sig);return
         if len(self.s['trade'])>=MAX_POSITIONS:
@@ -137,6 +191,11 @@ class Engine:
             self.skip('Заняты все 7 слотов',sig);return
         if not self.s['enabled'] or not self.live_ok:
             self.skip('Пауза/нет связи',sig);return
+        if retry is not None:
+            if (not self.confirmed_zero(self.api.order(sig.symbol,retry['entry']),sig.symbol,retry['entry'])
+                or any(x.get('symbol')==sig.symbol for x in self.last_positions)
+                or any(x.get('symbol')==sig.symbol for x in self.last_orders)):
+                self.skip('Повтор: первый нулевой вход не подтверждён',sig);return
         ins=self.api.instrument(sig.symbol)
         if not ins or ins.get('status')!='Trading' or ins.get('contractType')!='LinearPerpetual' or ins.get('settleCoin')!='USDT':
             raise ValueError('Не USDT perpetual в Trading')
@@ -164,8 +223,11 @@ class Engine:
              maxlimit=str(qdata.get('maxOrderQty','0')),maker=str(maker),fee_verified=verified,
              executions={},funding={},exec_until=0,avg_link=None,avg_state='none',avg_notified=False,
              tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
-             target=None,manual_warning=False,strategy_version=9,risk_version=9,risk_ready=False,taker=str(max(taker,D('.00055'))),
+             target=None,manual_warning=False,strategy_version=10,risk_version=10,risk_ready=False,signal_epoch=sig.epoch,is_retry=retry is not None,taker=str(max(taker,D('.00055'))),
              stop_links=[],stop_seq=0,stop_link=None,floor_goal='0',confirmed_floor='0',stop_state='none')
+        if retry is not None:
+            t['retry_of']=retry['message_id'];self.s['retry_counts']['attempts']+=1
+            LOG.info('ENTRY RETRY %s (msg %s, previous %s)',sig.symbol,sig.message_id,retry['message_id'])
         self.s['trade'][sig.symbol]=t;self.save()
         try:
             response=self.api.create(sig.symbol,sig.side,fmt(qty),link)
@@ -308,7 +370,7 @@ class Engine:
         # V9 adds a loss stop to EVERY owned cycle, including V8 and legacy
         # entries from the same volume. The original TP regime is retained.
         sym=t['symbol'];side=t['side'];opposite='Sell' if side=='Buy' else 'Buy'
-        t['risk_version']=9;t['risk_ready']=False
+        t.setdefault('risk_version',9);t['risk_ready']=False
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'));last=dec(quote.get('lastPrice'))
         if not (bid>0 and ask>=bid and last>0):
             return bool(t.get('stop_exit_pending'))
@@ -317,7 +379,7 @@ class Engine:
         # original averaging logic remains enabled until a profit lock.
         goal=dec(t.get('floor_goal'))
         if t.get('strategy_version',7)>=8:
-            goal=max(goal,eligible_lock(q,side,cash,taker,tick,bid,ask,last))
+            goal=max(goal,eligible_lock(q,side,cash,taker,tick,bid,ask,last,V10_LOCK_LEVELS if t.get('strategy_version',7)>=10 else LOCK_LEVELS))
         # Never downgrade a positive stage already confirmed by a previous V8.
         goal=max(goal,dec(t.get('confirmed_floor')),ZERO)
         if goal>dec(t.get('floor_goal')):
@@ -486,8 +548,7 @@ class Engine:
             if entry_live:return
             if not entry_fills:
                 order=self.api.order(sym,t['entry'])
-                if order and order.get('orderStatus') in TERMINAL and order.get('cumExecQty') not in ('',None) and dec(order['cumExecQty'])==0 and not ex and len(t['links'])==1:
-                    self.s['trade'].pop(sym,None);self.save();self.push(f'ℹ️ {sym}: вход не исполнен.');return
+                if not ex and not t.get('open_notified') and len(t['links'])==1 and self.release_zero_fill(t,order):return
                 if time.time()*1000-t['entry_sent_ms']>20000:
                     self.trade_stop(t,f'{sym}: вход не подтверждён; слот сохранён, выполняется повторная сверка истории Bybit.')
                     self.release_confirmed_flat(t)
@@ -517,16 +578,34 @@ class Engine:
                 t['settle_since']=0;self.save();return
             self.sync_funding(force=True)
             _,cash,fees,funding=ledger(ex,t['funding'].values())
+            exit_exec=[e for e in ex if e.get('side')!=t['side']]
+            exit_times=[int(e['execTime']) for e in exit_exec if e.get('execTime')]
+            entry_times=[int(e['execTime']) for e in entry_fills if e.get('execTime')]
+            closed_at=max(exit_times)/1000 if exit_times else time.time()
+            entered_at=min(entry_times)/1000 if entry_times else t.get('entry_sent_ms',t['entered_ms'])/1000
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
-                        averaged=bool(avg_fills),closed_at=time.time(),signal_id=t['signal_id'],circles=t.get('circles',1),
+                        averaged=bool(avg_fills),closed_at=closed_at,duration=max(0,closed_at-entered_at),signal_id=t['signal_id'],circles=t.get('circles',1),
                         strategy_version=t.get('strategy_version',7),risk_version=t.get('risk_version',9),floor_goal=t.get('floor_goal','0'),
                         protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
             self.s['closed'].append(result)
             self.s['trade'].pop(sym,None);self.save()
-            icon='✅' if cash>0 else '🔻'
-            self.push(f"{icon} DEMO | Закрыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\n{'Закрытие вручную · ' if manual else ''}Чистый PnL: {cash:+.4f} USDT\nКружков: {t.get('circles',1)} · V{t.get('strategy_version',7)}\n{'Защитный выход · ' if result['protective_exit'] else ''}Комиссии: {fees:.4f} | Funding: {funding:+.4f}")
+            hard_stop=result['protective_exit'] and dec(t.get('floor_goal'))<=ZERO and cash<ZERO
+            result['hard_stop_exit']=hard_stop;self.save()
+            direction='LONG' if t['side']=='Buy' else 'SHORT'
+            dur=self.duration_text(result['duration'])
+            v=t.get('strategy_version',7)
+            if hard_stop:
+                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{v} · DEMO\n🎯 Расчётный стоп: −39 USDT (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
+            elif cash>=ZERO:
+                stage=dec(t.get('confirmed_floor'))
+                final=V10_FINAL_TARGET if v>=10 else (FINAL_TARGET if v>=8 else TARGET)
+                tp_fill=any(e.get('orderLinkId') in t.get('tp_links',[]) for e in exit_exec)
+                how='Ручное закрытие' if manual else (f'Финальный тейк {final:.2f}' if tp_fill and not result['protective_exit'] else (f'Защищённая ступень {stage:+.2f}' if result['protective_exit'] and stage>ZERO else 'Закрытие позиции'))
+                self.push(f"💰 TAKE · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{v} · DEMO\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='take')
+            else:
+                self.push(f"ℹ️ Закрыта {sym} {direction}: PnL {cash:+.4f} USDT; не классический стоп −39; manual={manual} protective={result['protective_exit']} floor={t.get('floor_goal')}")
             return
         t['settle_since']=0
         t.pop('unresolved_flat_since',None)
@@ -543,12 +622,18 @@ class Engine:
         t.pop('ledger_since',None)
         if not t['open_notified']:
             if not t['fee_verified']:self.warn('fee:'+sym,f'{sym}: тариф maker не подтверждён API DEMO, расчёт по 0,02%; фактические комиссии будут в статистике.',silent=True)
-            t['open_notified']=True;t['entry_state']='filled';self.save()
-            self.push(f"{chr(0x1f7e2) if t['side']=='Buy' else chr(0x1f534)} DEMO | Открыта {sym} {'LONG' if t['side']=='Buy' else 'SHORT'}\nФакт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT | ×5\nКружков: {t.get('circles',1)}\nСигнал: https://t.me/{SOURCE}/{t['signal_id']}")
+            t['open_notified']=True;t['entry_state']='filled'
+            if t.get('is_retry'):self.s['retry_counts']['filled']+=1
+            self.save()
+            direction='LONG' if t['side']=='Buy' else 'SHORT'
+            mark='🟢' if t['side']=='Buy' else '🔴'
+            v=t.get('strategy_version',7)
+            retry_label=' · повторный вход' if t.get('is_retry') else ''
+            self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{v}{retry_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
-        cycle_target=FINAL_TARGET if t.get('strategy_version',7)>=8 else TARGET
+        cycle_target=V10_FINAL_TARGET if t.get('strategy_version',7)>=10 else (FINAL_TARGET if t.get('strategy_version',7)>=8 else TARGET)
         quote=self.api.ticker(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0:return
         if self.profit_protection(t,q,cash,quote,orders):return
@@ -603,14 +688,43 @@ class Engine:
             if bysym.get(sym) and sym in self.s['trade'] and not t.get('risk_ready'):
                 since=t.setdefault('risk_unconfirmed_since',time.time())
                 if time.time()-since>30:
-                    self.trade_stop(t,f'{sym}: защитный стоп V9 не подтверждён для всего текущего объёма более 30 секунд. Проверьте Bybit.')
+                    self.trade_stop(t,f'{sym}: защитный стоп не подтверждён для всего текущего объёма более 30 секунд. Проверьте Bybit.')
             else:t.pop('risk_unconfirmed_since',None)
         if self.s.get('v9_migration_pending') and all(t.get('risk_ready') for t in self.s['trade'].values()):
             self.s['v9_migration_pending']=False;self.save()
-            self.push('🛡 V9: все сохранённые позиции сверены; стопы подтверждены или позиции закрыты.')
+            self.push('🛡 V10: все сохранённые позиции сверены; стопы подтверждены или позиции закрыты.')
         if ok and not self.last_error:
             self.ready=True
         self.save()
+    @staticmethod
+    def duration_text(seconds):
+        seconds=max(0,int(seconds))
+        if seconds<60:return f'{seconds} сек'
+        minutes=seconds//60
+        if minutes<60:return f'{minutes} мин {seconds%60:02d} сек'
+        hours,minutes=divmod(minutes,60);days,hours=divmod(hours,24)
+        return f'{days} д {hours} ч {minutes:02d} мин' if days else f'{hours} ч {minutes:02d} мин'
+    def status_lines(self):
+        status='разрешены' if self.s['enabled'] and self.ready and self.live_ok and not self.s.get('v9_migration_pending') else 'остановлены'
+        unprotected=[t['symbol'] for t in self.s['trade'].values() if not t.get('risk_ready')]
+        lines=[f'Входы: {status} · связь: {"есть" if self.live_ok else "нет"}']
+        if self.s.get('v9_migration_pending'):lines.append('Сверка сохранённых позиций: ожидается подтверждение.')
+        if unprotected:lines.append('Стоп не подтверждён: '+', '.join(unprotected))
+        if self.last_error:lines.append('⚠️ '+str(self.last_error)[:250])
+        if self.s['technical_events']:
+            # Prefer the newest warning over routine protection confirmations.
+            ev=next((ev for ev in reversed(self.s['technical_events']) if ev['message'].startswith('⚠️')),self.s['technical_events'][-1])
+            lines.append('Последнее предупреждение/событие '+datetime.fromtimestamp(ev['time'],MINSK).strftime('%H:%M:%S')+': '+ev['message'])
+        return '\n'.join(lines)
+    def period_stats(self,closed,now=None):
+        now=time.time() if now is None else now
+        midnight=datetime.fromtimestamp(now,MINSK).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+        lines=[]
+        for label,start in [('Сегодня · Минск',midnight),('Последние 7 дней',now-7*86400),('Последние 30 дней',now-30*86400),('Всё время',None)]:
+            rows=closed if start is None else [x for x in closed if x.get('closed_at') is not None and start<=float(x['closed_at'])<=now]
+            n=len(rows);values=[dec(x['pnl']) for x in rows];wins=sum(v>ZERO for v in values);losses=sum(v<ZERO for v in values);flat=n-wins-losses
+            lines.append(f'{label}: {sum(values,ZERO):+.2f} USDT\n  Сделок {n} · 🟢 {wins} · 🔴 {losses}'+(f' · ⚪ {flat}' if flat else ''))
+        return '\n\n'.join(lines)
     def command(self,text):
         if text in ('▶️ Старт','/trade'):
             if not self.live_ok:return '⏳ Канал пока не подключён. Дождитесь уведомления.'
@@ -618,9 +732,9 @@ class Engine:
             except Exception as e:return f'⚠️ Нельзя запустить: {e}'
             if not self.ready or self.s.get('v9_migration_pending') or any(not t['open_notified'] or not t.get('risk_ready') for t in self.s['trade'].values()):
                 return '⚠️ Есть несверенная позиция или неподтверждённый стоп. Дождитесь сверки и проверьте Bybit.'
-            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · фильтр спреда выключен · стоп −$39 · лестница $0,30 / $0,50 / $0,80.'
+            self.s['enabled']=True;self.save();return f'▶️ DEMO/Cross: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · фильтр спреда выключен · стоп −$39 · лестница до $10 (новые сделки) · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
-            self.s['enabled']=False;self.save()
+            self.s['enabled']=False;self.s['retry_pending'].clear();self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
             for t in self.s['trade'].values():
                 if t['avg_link'] and t['avg_state'] in ('intent','submitted'):
@@ -632,12 +746,12 @@ class Engine:
             return f"💰 DEMO BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНачальная маржа при 7 двойных входах ≈ $280 без комиссий. Cross использует общий баланс; это не предел потерь."
         if text in ('📂 Позиции','/positions'):
             pos=self.api.positions()
-            if not pos:return '📂 Открытых позиций нет.'
+            if not pos:return '📂 Открытых позиций нет.\n'+self.status_lines()
             lines=[]
             for p in pos:
                 sym=p['symbol'];t=self.s['trade'].get(sym)
                 lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {t.get('target') if t else 'сторонняя позиция'}\nСтоп: {t.get('confirmed_floor') if t and t.get('risk_ready') else 'не подтверждён'} USDT · запрос {fmt(max(dec(t.get('floor_goal')),ZERO)) if t and dec(t.get('floor_goal'))>ZERO else '-39'} · {t.get('stop_state','нет') if t else '—'}")
-            return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)
+            return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
         if text in ('📊 Статистика','/stats'):
             cl=self.s['closed'];n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
             wins=sum(dec(x['pnl'])>0 for x in cl)
@@ -656,14 +770,20 @@ class Engine:
             v9=[x for x in cl if x.get('risk_version')==9]
             v9pnl=sum((dec(x['pnl']) for x in v9),ZERO)
             by_signal+=f'\nV9 (закрыто с новой защитой): {len(v9)} · PnL {v9pnl:+.4f} USDT · отрицательные защитные выходы {sum(bool(x.get("protective_exit")) and dec(x["pnl"])<ZERO for x in v9)}'
+            v10=[x for x in cl if x.get('strategy_version')==10]
+            by_signal+=f'\nV10 (закрыто): {len(v10)} · PnL {sum((dec(x["pnl"]) for x in v10),ZERO):+.4f} USDT · стоп-лоссов {sum(bool(x.get("hard_stop_exit")) for x in v10)}'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             if self.s['unreconciled_closed']:note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.s['unreconciled_closed'])} (не включены в итог)."
-            return f"📊 DEMO статистика с момента запуска\nЗакрыто: {n} · в плюс: {wins}\nВинрейт закрытых (не учитывает открытый минус): {wins/n*100 if n else 0:.1f}%\nЧистый закрытый PnL: {pnl:+.4f} USDT\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
+            return f"📊 СТАТИСТИКА · DEMO CROSS\n━━━━━━━━━━━━━━\n{self.period_stats(cl)}\n\nОбщий винрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
             msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nФильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Аварийный стоп −39 USDT на цикл; фактический итог может отличаться."
+            msg+='\n'+self.status_lines()
+            rc=self.s['retry_counts']
+            msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
+            msg+='\nЛестница новых сделок до $10; 1 повтор на новом сигнале того же направления после подтверждённого нулевого входа (≤60 сек).'
             if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO v9 · CROSS\nНовые входы: {'включены' if self.s['enabled'] and self.ready and self.live_ok else 'остановлены'}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$39 · лестница $0,30 → $0,50 → $0,80 · {COOLDOWN_MINUTES} мин · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V10 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$39 · лестница до $10 · {COOLDOWN_MINUTES} мин · спред без фильтра\nУправление кнопками ниже."

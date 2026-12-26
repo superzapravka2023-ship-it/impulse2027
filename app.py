@@ -1,5 +1,5 @@
 """Telegram reader + separate control bot + single-owner Bybit DEMO engine."""
-import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,urllib.parse
+import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,urllib.parse,html
 from pathlib import Path
 from bybit import Bybit
 from engine import Engine
@@ -40,7 +40,10 @@ class TG:
         if not r.get('ok'):raise RuntimeError('Telegram Bot API error '+str(r.get('error_code','?')))
         return r['result']
     def send(self,text):
-        self.api('sendMessage',{'chat_id':self.admin,'text':str(text)[:4000],'reply_markup':MENU,'link_preview_options':{'is_disabled':True}})
+        # Bold alert/menu headline; escape all dynamic data, never interpret symbols as markup.
+        head,sep,body=str(text)[:4000].partition('\n')
+        rendered='<b>'+html.escape(head)+'</b>'+(sep+html.escape(body) if sep else '')
+        self.api('sendMessage',{'chat_id':self.admin,'text':rendered,'parse_mode':'HTML','reply_markup':MENU,'link_preview_options':{'is_disabled':True}})
     def notify_loop(self):
         while not stop.is_set() or not self.outgoing.empty():
             try:text=self.outgoing.get(timeout=.5)
@@ -131,7 +134,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        outgoing.put('🤖 Impulse DEMO V9 Cross подключён к Bybit. Ожидаю канал и команду «Старт». Существующие позиции будут сверены.')
+        LOG.info('Impulse DEMO V10 Cross: ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e))
     next_tick=0;last_err=0
@@ -146,8 +149,8 @@ def run():
                         old=engine.live_ok
                         engine.set_live(evt[1])
                         if old!=evt[1]:
-                            outgoing.put(('📡 Канал подключён. ' if evt[1] else '⚠️ Связь с каналом потеряна; входы блокируются. ')+
-                                         ('Новые входы разрешены.' if evt[1] and store.data['enabled'] and engine.ready else 'Текущие тейки и защита обслуживаются.'))
+                            LOG.info('%s %s',('Канал подключён.' if evt[1] else 'Связь с каналом потеряна; входы блокируются.'),
+                                     ('Новые входы разрешены.' if evt[1] and store.data['enabled'] and engine.ready else 'Текущие тейки и защита обслуживаются.'))
                     elif evt[0]=='command':
                         outgoing.put(engine.command(evt[1]))
                 if time.monotonic()>=next_tick:

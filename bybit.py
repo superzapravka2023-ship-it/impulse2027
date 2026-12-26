@@ -53,9 +53,13 @@ class Bybit:
         return self.pages('/v5/order/realtime',{'category':'linear','settleCoin':'USDT','openOnly':0,'limit':50})
     def order(self,symbol,link):
         par={'category':'linear','symbol':symbol,'orderLinkId':link}
-        for path in ['/v5/order/realtime','/v5/order/history']:
-            r=self.call(path,par).get('list',[])
-            if r:return r[0]
+        for path,query in [('/v5/order/realtime',par),('/v5/order/history',par),
+                           ('/v5/order/history',{**par,'orderStatus':'Cancelled,Rejected,Deactivated'})]:
+            # Bybit history excludes these unfilled terminal states by default.
+            # Exact-link filtering avoids mistaking an unrelated order for ours.
+            r=self.call(path,query).get('list',[])
+            row=next((o for o in r if o.get('symbol')==symbol and o.get('orderLinkId')==link),None)
+            if row:return row
         return None
     def instrument(self,s):
         a=self.call('/v5/market/instruments-info',{'category':'linear','symbol':s}).get('list',[])

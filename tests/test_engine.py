@@ -154,7 +154,8 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(any('сверка' in n or 'расхождение' in n for n in self.notes))
         self.e.s['trade']['AUSDT']['ledger_since']=time.time()-31
         self.e.tick()
-        self.assertTrue(any('более 30 секунд' in n for n in self.notes))
+        self.assertFalse(any('более 30 секунд' in n for n in self.notes))
+        self.assertTrue(any('более 30 секунд' in n['message'] for n in self.e.s['technical_events']))
     def test_existing_volume_skip_migration(self):
         self.e.s['skipped']=4;self.e.s.pop('skip_reasons');self.e.s.pop('recent_skips')
         self.store.save()
@@ -208,10 +209,12 @@ class EngineTest(unittest.TestCase):
         self.api.fail_create=True;self.signal(1);t=self.e.s['trade']['AUSDT']
         t['entry_sent_ms']-=30000
         self.e.tick();self.e.last_warn.clear();self.e.tick()
-        self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),1)
+        self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),0)
+        self.assertEqual(len([n for n in self.e.s['technical_events'] if 'вход не подтверждён' in n['message']]),1)
         self.store.close();self.store=Store(self.d.name,'demo-key')
         self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.tick()
-        self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),1)
+        self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),0)
+        self.assertEqual(len([n for n in self.e.s['technical_events'] if 'вход не подтверждён' in n['message']]),1)
         self.assertIn('AUSDT',self.e.s['trade']);self.assertFalse(self.e.s['enabled'])
     def test_unknown_fee_does_not_invent_pnl(self):
         self.signal(1);t=self.e.s['trade']['AUSDT'];q=self.api.ps['AUSDT']['size']
@@ -343,9 +346,9 @@ class EngineTest(unittest.TestCase):
     def opened(self,side='Buy'):
         self.signal(1,side=side);self.e.tick();self.e.tick()
         return self.e.s['trade']['AUSDT']
-    def test_v9_final_target_is_80(self):
+    def test_v10_final_target_is_1000(self):
         t=self.opened();tp=self.api.os[t['tp_links'][0]]
-        q=D(tp['qty']);self.assertGreaterEqual(exit_net(q,'Buy',D(t['cash']),D(tp['price']),D(t['maker'])),D('.80'))
+        q=D(tp['qty']);self.assertGreaterEqual(exit_net(q,'Buy',D(t['cash']),D(tp['price']),D(t['maker'])),D('10.00'))
         self.assertEqual(len(self.api.stop_created),1);self.assertEqual(D(t['confirmed_floor']),LOSS_FLOOR)
     def test_long_ladder_and_no_duplicate(self):
         t=self.opened();self.set_price('10.054','10.055');self.e.tick()
@@ -381,7 +384,7 @@ class EngineTest(unittest.TestCase):
         self.e.tick();self.assertFalse(self.api.os)
         self.e.tick();t['settle_since']=time.time()-10;self.e.tick()
         self.assertFalse(self.e.s['trade']);self.assertTrue(self.e.s['closed'][0]['protective_exit'])
-        self.assertEqual(self.e.s['closed'][0]['strategy_version'],9)
+        self.assertEqual(self.e.s['closed'][0]['strategy_version'],10)
         self.assertGreaterEqual(D(self.e.s['closed'][0]['pnl']),D('.30')-D('.00000001'))
     def test_unknown_stop_not_repeated(self):
         self.signal(1);t=self.e.s['trade']['AUSDT']
