@@ -389,10 +389,10 @@ class EngineTest(unittest.TestCase):
     def test_v10_final_target_is_1000(self):
         t=self.opened();tp=self.api.os[t['tp_links'][0]]
         q=D(tp['qty']);self.assertGreaterEqual(exit_net(q,'Buy',D(t['cash']),D(tp['price']),D(t['maker'])),D('10.00'))
-        self.assertEqual(len(self.api.stop_created),1);self.assertEqual(D(t['confirmed_floor']),LOSS_FLOOR)
+        self.assertEqual(len(self.api.stop_created),1);self.assertEqual(D(t['confirmed_floor']),NEW_LOSS_FLOOR)
     def test_long_ladder_and_no_duplicate(self):
         t=self.opened();self.set_price('10.054','10.055');self.e.tick()
-        self.assertEqual(D(t['floor_goal']),D('.30'));self.assertEqual(D(t['confirmed_floor']),LOSS_FLOOR)
+        self.assertEqual(D(t['floor_goal']),D('.30'));self.assertEqual(D(t['confirmed_floor']),NEW_LOSS_FLOOR)
         self.assertNotIn(t['avg_link'],self.api.os)
         self.assertEqual(len(self.api.stop_created),1)
         first=t['stop_link'];self.e.tick();self.assertEqual(D(t['confirmed_floor']),D('.30'))
@@ -470,7 +470,7 @@ class EngineTest(unittest.TestCase):
             t['links'].remove(link);t['stop_links']=[]
             t['stop_link']=None;t['stop_seq']=0;t['stop_state']='none';t['confirmed_floor']='0'
         t['strategy_version']=8
-        for k in ('risk_version','risk_ready','v9_stop_confirmed'):t.pop(k,None)
+        for k in ('risk_version','risk_ready','v9_stop_confirmed','loss_floor'):t.pop(k,None)
         self.e.s['engine_version']=8
         self.e.s['enabled']=True
         self.store.save()
@@ -521,7 +521,7 @@ class EngineTest(unittest.TestCase):
             q=D(self.api.ps['AUSDT']['size']);st=self.api.os[link]
             self.assertEqual(D(st['qty']),q);self.assertGreater(D(st['triggerPrice']),old)
             p=D(st['triggerPrice'])*(1-STOP_SLIP)
-            self.assertGreaterEqual(exit_net(q,side,D(t['cash']),p,D('.00055')),LOSS_FLOOR)
+            self.assertGreaterEqual(exit_net(q,side,D(t['cash']),p,D('.00055')),NEW_LOSS_FLOOR)
             self.assertEqual(len(self.api.stop_created),1)
     def test_short_loss_stop_after_average(self):
         t=self.opened('Sell');link=t['stop_link'];old=D(self.api.os[link]['triggerPrice'])
@@ -530,7 +530,7 @@ class EngineTest(unittest.TestCase):
         self.e.tick();self.e.tick()
         q=D(self.api.ps['AUSDT']['size']);st=self.api.os[link]
         self.assertEqual(D(st['qty']),q);self.assertLess(D(st['triggerPrice']),old)
-        self.assertGreaterEqual(exit_net(q,'Sell',D(t['cash']),D(st['triggerPrice'])*(1+STOP_SLIP),D('.00055')),LOSS_FLOOR)
+        self.assertGreaterEqual(exit_net(q,'Sell',D(t['cash']),D(st['triggerPrice'])*(1+STOP_SLIP),D('.00055')),NEW_LOSS_FLOOR)
     def test_loss_stop_qty_race_breach_market_after_old_terminal(self):
         t=self.opened();link=t['stop_link'];avg=self.api.os[t['avg_link']]
         self.api.fill('AUSDT','Buy',avg['qty'],avg['price'],avg['orderLinkId'])
@@ -542,7 +542,7 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn('AUSDT',self.api.ps)
     def test_hard_stop_not_cancelled_by_pause_or_profit_take(self):
         t=self.opened();link=t['stop_link'];self.e.command('/pause')
-        self.assertIn(link,self.api.os);self.assertEqual(D(t['confirmed_floor']),LOSS_FLOOR)
+        self.assertIn(link,self.api.os);self.assertEqual(D(t['confirmed_floor']),NEW_LOSS_FLOOR)
         tp=self.api.os[t['tp_links'][0]]
         self.api.fill('AUSDT','Sell',tp['qty'],tp['price'],tp['orderLinkId'])
         self.e.tick();self.assertNotIn(link,self.api.os)
@@ -555,7 +555,7 @@ class EngineTest(unittest.TestCase):
         self.e.tick();self.e.tick()
         q=D(self.api.ps['AUSDT']['size']);old=t['stop_link'];self.api.os.pop(old,None)
         t['links'].remove(old);t['stop_links']=[];t['stop_link']=None;t['stop_seq']=0;t['stop_state']='none'
-        t['strategy_version']=8;t['confirmed_floor']='0';t.pop('risk_version',None);t.pop('v9_stop_confirmed',None)
+        t['strategy_version']=8;t['confirmed_floor']='0';t.pop('risk_version',None);t.pop('v9_stop_confirmed',None);t.pop('loss_floor',None)
         self.e.s['engine_version']=8;self.store.save()
         self.store.close();self.store=Store(self.d.name,'demo-key')
         self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)

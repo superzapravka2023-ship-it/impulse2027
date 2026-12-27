@@ -17,7 +17,8 @@ COOLDOWN_MINUTES=COOLDOWN_SECONDS//60
 FINAL_TARGET=D('.80') # retained for V8/V9 cycles
 V10_FINAL_TARGET=D('10.00')
 RETRY_WINDOW_SECONDS=60
-LOSS_FLOOR=D('-39') # net target, $1 reserve to approximate -$40
+LOSS_FLOOR=D('-39') # legacy cycles, preserved across upgrades
+NEW_LOSS_FLOOR=D('-8') # new V10.4 cycles only; modeled net trigger, not guarantee
 LOSS_BUDGET=D('-40')
 LOCK_LEVELS=(D('.30'),D('.50')) # retained for V8/V9 cycles
 V10_LOCK_LEVELS=LOCK_LEVELS+(D('.80'),D('1.00'))+tuple(D(i)/2 for i in range(3,20))
@@ -30,6 +31,13 @@ PATTERN=re.compile(r'([🟢🔴](?:[\s\ufe0f]*[🟢🔴])*)[\s\ufe0f]+([^\W_]+US
 
 def dec(v):
     return D(str(v)) if v not in ('',None) else ZERO
+
+def cycle_loss_floor(trade):
+    # Old saved cycles never inherit the new default. Persisted values are validated.
+    floor=dec(trade.get('loss_floor',LOSS_FLOOR))
+    if floor not in (LOSS_FLOOR,NEW_LOSS_FLOOR):
+        raise ValueError('Некорректный сохранённый стоп цикла')
+    return floor
 
 def fmt(v):
     return format(dec(v),'f')

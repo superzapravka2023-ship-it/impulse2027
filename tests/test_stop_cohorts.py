@@ -1,0 +1,111 @@
+import unittest, tempfile,time
+from unittest.mock import patch
+from engine import Engine
+from strategy import D, LOSS_FLOOR, NEW_LOSS_FLOOR, STOP_SLIP, exit_net, protection_price
+from state import Store
+from test_engine import Fake
+
+class CohortTests(unittest.TestCase):
+    def setUp(self):
+        self.d=tempfile.TemporaryDirectory();self.store=Store(self.d.name,'demo')
+        self.api=Fake();self.notes=[]
+        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
+    def tearDown(self):
+        self.store.close();self.d.cleanup()
+    def sig(self,i,symbol='OLDUSDT',side='Buy'):
+        c,d=('🟢','up') if side=='Buy' else ('🔴','down')
+        self.e.handle_message(i,time.time(),f'{c} {symbol} {d} to 3.5%')
+    def open(self,i,symbol,side='Buy',legacy=False):
+        with patch('engine.NEW_LOSS_FLOOR',LOSS_FLOOR if legacy else NEW_LOSS_FLOOR):
+            self.sig(i,symbol,side)
+        self.e.tick();self.e.tick()
+        t=self.e.s['trade'][symbol]
+        if legacy:t.pop('loss_floor') # V10.3 snapshot truly lacks the field.
+        return t
+    def restart(self):
+        self.store.save();self.store.close();self.store=Store(self.d.name,'demo')
+        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+    def set_price(self,p):
+        self.api.quote.update(bid1Price=str(p),ask1Price=str(D(p)+D('.001')),lastPrice=str(p))
+    def assert_floor(self,sym,expected):
+        t=self.e.s['trade'][sym];q=D(self.api.ps[sym]['size'])
+        self.assertEqual(D(t['loss_floor']),expected)
+        self.assertEqual(D(t['confirmed_floor']),expected)
+        st=self.api.os[t['stop_link']]
+        self.assertEqual(D(st['qty']),q)
+        fill=D(st['triggerPrice'])*(1-STOP_SLIP if t['side']=='Buy' else 1+STOP_SLIP)
+        self.assertGreaterEqual(exit_net(q,t['side'],D(t['cash']),fill,D('.00055')),expected)
+    def test_old_loss_17_is_not_closed_or_tightened_on_upgrade(self):
+        t=self.open(1,'OLDUSDT',legacy=True)
+        link=t['stop_link'];before=dict(self.api.os[link]);count=len(self.api.stop_created)
+        self.set_price('8.30')
+        self.restart()
+        self.assertTrue(self.e.s['v9_migration_pending'])
+        self.e.tick();self.e.tick()
+        self.assertFalse(self.e.s['v9_migration_pending']);self.assert_floor('OLDUSDT',LOSS_FLOOR)
+        self.assertEqual(self.api.os[link],before)
+        self.assertEqual(len(self.api.stop_created),count)
+        self.assertFalse(self.api.market_exits)
+        self.assertIn('OLDUSDT',self.api.ps)
+    def test_mixed_old_new_and_restart(self):
+        self.open(1,'OLDUSDT',legacy=True);self.restart();self.e.tick();self.e.tick()
+        self.open(2,'NEWUSDT','Sell')
+        self.assert_floor('OLDUSDT',LOSS_FLOOR);self.assert_floor('NEWUSDT',NEW_LOSS_FLOOR)
+        self.restart();self.e.tick()
+        self.assert_floor('OLDUSDT',LOSS_FLOOR);self.assert_floor('NEWUSDT',NEW_LOSS_FLOOR)
+        msg=self.e.command('/positions');self.assertIn('запрос -39',msg);self.assertIn('запрос -8',msg)
+        self.assertTrue(self.e.recovery_verified()) # mixed hard floors accepted
+    def test_legacy_positive_lock_survives(self):
+        t=self.open(1,'OLDUSDT',legacy=True)
+        self.set_price('10.054');self.e.tick();self.e.tick()
+        t=self.e.s['trade']['OLDUSDT'];link=t['stop_link'];before=dict(self.api.os[link])
+        self.assertEqual(D(t['confirmed_floor']),D('.30'))
+        self.restart();self.e.tick()
+        self.assertEqual(self.e.s['trade']['OLDUSDT']['loss_floor'],'-39')
+        self.assertEqual(self.api.os[link],before)
+        self.assertFalse(self.api.market_exits)
+    def test_new_hard_stop_notification_and_statistics(self):
+        t=self.open(1,'NEWUSDT')
+        self.assert_floor('NEWUSDT',NEW_LOSS_FLOOR)
+        link=t['stop_link'];self.api.fill('NEWUSDT','Sell',self.api.ps['NEWUSDT']['size'],'9.19',link,False)
+        self.e.tick();self.e.tick();t['settle_since']=time.time()-10;self.e.tick()
+        self.assertEqual(self.e.s['closed'][-1]['loss_floor'],'-8')
+        self.assertTrue(self.e.s['closed'][-1]['hard_stop_exit'])
+        self.assertTrue(any('STOP-LOSS' in n and 'Расчётный стоп: -8 USDT' in n for n in self.notes))
+        self.assertIn('V10.4 (стоп −8, закрыто): 1',self.e.command('/stats'))
+    def test_pending_legacy_entry_remains_legacy(self):
+        self.api.fail_create=True
+        self.sig(1,'OLDUSDT');t=self.e.s['trade']['OLDUSDT'];t.pop('loss_floor')
+        self.restart()
+        self.assertEqual(self.e.s['trade']['OLDUSDT']['loss_floor'],'-39')
+        self.assertTrue(self.e.s['v9_migration_pending'])
+        self.assertFalse(self.e.s['enabled'])
+
+    def test_new_stop_reprices_after_average_without_loosening(self):
+        for i,side,sym,near in [(1,'Buy','LONGUSDT','9.79'),(2,'Sell','SHORTUSDT','10.21')]:
+            self.set_price('10')
+            t=self.open(i,sym,side)
+            link=t['stop_link'];previous=D(self.api.os[link]['triggerPrice'])
+            add=self.api.os[t['avg_link']]
+            self.set_price(near)
+            self.api.fill(sym,side,add['qty'],add['price'],add['orderLinkId'])
+            self.e.tick();self.e.tick()
+            t=self.e.s['trade'][sym];q=D(self.api.ps[sym]['size'])
+            self.assertEqual(t['stop_link'],link)
+            self.assert_floor(sym,NEW_LOSS_FLOOR)
+            exact=protection_price(q,side,D(t['cash']),D(t['taker']),D(t['tick']),NEW_LOSS_FLOOR)
+            self.assertEqual(D(self.api.os[link]['triggerPrice']),max(previous,exact) if side=='Buy' else min(previous,exact))
+            # Finish the isolated cycle before changing the quote for the next side.
+            self.api.fill(sym,'Sell' if side=='Buy' else 'Buy',q,near,link,False)
+            self.e.tick();self.e.tick();t['settle_since']=time.time()-10;self.e.tick()
+    def test_legacy_averaged_loss_preserves_stop_price(self):
+        t=self.open(1,'OLDUSDT',legacy=True)
+        add=self.api.os[t['avg_link']]
+        self.set_price('9.79');self.api.fill('OLDUSDT','Buy',add['qty'],add['price'],add['orderLinkId'])
+        self.e.tick();self.e.tick()
+        link=t['stop_link'];before=dict(self.api.os[link])
+        self.set_price('9.05')
+        self.restart();self.e.tick();self.e.tick()
+        self.assert_floor('OLDUSDT',LOSS_FLOOR)
+        self.assertEqual(self.api.os[link],before)
+        self.assertFalse(self.api.market_exits)
