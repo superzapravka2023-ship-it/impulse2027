@@ -2,7 +2,10 @@
 import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,urllib.parse,html
 from pathlib import Path
 from bybit import Bybit
-from engine import Engine, StatusNotice
+from engine import Engine, StatusNotice, MINSK
+from dataclasses import dataclass
+from pnl_chart import summarize, render, caption
+from uuid import uuid4
 from state import Store
 from strategy import SOURCE,COOLDOWN_SECONDS
 
@@ -28,6 +31,22 @@ class Config:
         self.max_age=float(os.getenv('MAX_SIGNAL_AGE_SECONDS','12'))
         if not 2<=self.max_age<=60:raise RuntimeError('MAX_SIGNAL_AGE_SECONDS: 2–60')
 
+@dataclass(frozen=True)
+class StatisticsReply:
+    text: str
+    series: object
+
+def command_reply(engine, text):
+    # Existing text is unchanged and still returned if chart preparation fails.
+    result=engine.command(text)
+    if text not in ('📊 Статистика','/stats'):return result
+    try:
+        series=summarize(engine.s.get('closed',[]),MINSK,unreconciled=len(engine.s.get('unreconciled_closed',[])))
+        return StatisticsReply(result,series)
+    except Exception:
+        LOG.warning('Statistics chart unavailable: history aggregation failed')
+        return result
+
 class TG:
     def __init__(self,token,admin,outgoing,incoming):
         self.token=token;self.admin=admin;self.outgoing=outgoing;self.incoming=incoming
@@ -44,6 +63,27 @@ class TG:
         head,sep,body=str(text)[:4000].partition('\n')
         rendered='<b>'+html.escape(head)+'</b>'+(sep+html.escape(body) if sep else '')
         self.api('sendMessage',{'chat_id':self.admin,'text':rendered,'parse_mode':'HTML','reply_markup':MENU,'link_preview_options':{'is_disabled':True}})
+    def send_photo(self, image, description):
+        # Telegram direct upload; no public URLs or third-party chart services.
+        boundary='Impulse'+uuid4().hex
+        parts=[]
+        for key,value in [('chat_id',str(self.admin)),('caption',description[:1024])]:
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'.encode()+value.encode('utf-8')+b'\r\n')
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="pnl-30-days.png"\r\nContent-Type: image/png\r\n\r\n'.encode()+image+b'\r\n')
+        payload=b''.join(parts)+f'--{boundary}--\r\n'.encode()
+        req=urllib.request.Request('https://api.telegram.org/bot'+self.token+'/sendPhoto',
+                data=payload,headers={'Content-Type':'multipart/form-data; boundary='+boundary})
+        try:
+            with urllib.request.urlopen(req,timeout=15) as f:r=json.load(f)
+        except Exception as e:raise RuntimeError('Telegram photo transport: '+type(e).__name__) from None
+        if not r.get('ok'):raise RuntimeError('Telegram photo error '+str(r.get('error_code','?')))
+        return r.get('result')
+    def send_statistics(self, reply):
+        self.send(reply.text)
+        # Render and upload in the notifier thread, never inside trading loop.
+        try:self.send_photo(render(reply.series),caption(reply.series))
+        except Exception:
+            LOG.warning('Statistics chart was not delivered; text statistics were sent')
     def notify_loop(self):
         # Status transitions are persisted by Engine. Keep their relative
         # order and retry delivery without blocking the execution engine.
@@ -64,7 +104,9 @@ class TG:
             if isinstance(text,StatusNotice):
                 pending.append(text)
                 continue
-            try:self.send(text)
+            try:
+                if isinstance(text,StatisticsReply):self.send_statistics(text)
+                else:self.send(text)
             except Exception as e:LOG.warning('Notification not delivered: %s',str(e))
     def command_loop(self):
         # Secure control bot: only the owner's own private DM, not channel or bot ID.
@@ -154,7 +196,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V10.5 Cross: ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V10.6 Cross (стратегия V10.5, график): ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
     next_tick=0
@@ -172,7 +214,7 @@ def run():
                             LOG.info('%s %s',('Канал подключён.' if evt[1] else 'Связь с каналом потеряна; входы блокируются.'),
                                      ('Новые входы разрешены.' if evt[1] and store.data['enabled'] and engine.ready else 'Текущие тейки и защита обслуживаются.'))
                     elif evt[0]=='command':
-                        outgoing.put(engine.command(evt[1]))
+                        outgoing.put(command_reply(engine,evt[1]))
                     elif evt[0]=='notice_ack':
                         engine.ack_notice(evt[1])
                 if time.monotonic()>=next_tick:
