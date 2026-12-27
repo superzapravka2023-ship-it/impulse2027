@@ -98,6 +98,7 @@ class V10Tests(unittest.TestCase):
         q=self.api.ps[t['symbol']]['size'];self.api.fill(t['symbol'],'Sell' if t['side']=='Buy' else 'Buy',q,str(price),link,not market)
         self.e.tick();self.e.tick();t['settle_since']=time.time()-10;self.e.tick()
         return self.e.s['closed'][-1]
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_v10_long_all_steps_same_stop(self):
         t=self.opened();link=t['stop_link'];prev=D(self.api.os[link]['triggerPrice'])
         self.assertEqual(len(V10_LOCK_LEVELS),21)
@@ -117,6 +118,7 @@ class V10Tests(unittest.TestCase):
         self.set_quote_for_net(t,'4.18');self.e.tick();self.e.tick()
         self.assertEqual(D(t['confirmed_floor']),D('4'));self.assertLess(D(self.api.os[link]['triggerPrice']),old)
         self.assertEqual(len(self.api.stop_created),1)
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_existing_v9_retains_80_target_and_old_steps(self):
         self.signal(1);t=self.e.s['trade']['AUSDT'];t['strategy_version']=9;t['risk_version']=9
         self.e.s['engine_version']=9;self.e.tick();self.e.tick();tp=t['tp_links'][-1];old=self.api.os[tp]['price']

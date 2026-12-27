@@ -162,6 +162,7 @@ class Engine:
             actual,cash,_,_=ledger(t['executions'].values(),t['funding'].values())
             if actual!=(q if t['side']=='Buy' else -q):return False
             orders={o['orderLinkId']:o for o in self.last_orders if o.get('symbol')==sym}
+            if t.get('ladder_unbounded') and t.get('tp_links'):return False
             if t['entry'] in orders:return False
             for link in (t.get('avg_link'),):
                 if not link:continue
@@ -187,7 +188,7 @@ class Engine:
             # the currently confirmed stop and owned reduce-only take-profit.
             for lid,row in orders.items():
                 if lid==link or (self.s['enabled'] and lid==t.get('avg_link')):continue
-                if lid not in t['tp_links'] or str(row.get('reduceOnly')).lower()!='true':return False
+                if t.get('ladder_unbounded') or lid not in t['tp_links'] or str(row.get('reduceOnly')).lower()!='true':return False
             if t.get('tp_state') in ('intent','submitted','live') and t.get('tp_links') and t['tp_links'][-1] not in orders:
                 old=self.api.order(sym,t['tp_links'][-1])
                 if not old or old.get('symbol')!=sym or old.get('orderLinkId')!=t['tp_links'][-1] or old.get('orderStatus') not in TERMINAL:return False
@@ -389,7 +390,7 @@ class Engine:
              maxlimit=str(qdata.get('maxOrderQty','0')),maker=str(maker),fee_verified=verified,
              executions={},funding={},exec_until=0,avg_link=None,avg_state='none',avg_notified=False,
              tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
-             target=None,manual_warning=False,strategy_version=10,risk_version=10,loss_floor=fmt(NEW_LOSS_FLOOR),risk_ready=False,signal_epoch=sig.epoch,is_retry=retry is not None,taker=str(max(taker,D('.00055'))),
+             target=None,manual_warning=False,strategy_version=10,risk_version=10,ladder_unbounded=NEW_UNCAPPED,loss_floor=fmt(NEW_LOSS_FLOOR),risk_ready=False,signal_epoch=sig.epoch,is_retry=retry is not None,taker=str(max(taker,D('.00055'))),
              stop_links=[],stop_seq=0,stop_link=None,floor_goal='0',confirmed_floor='0',stop_state='none')
         if retry is not None:
             t['retry_of']=retry['message_id'];self.s['retry_counts']['attempts']+=1
@@ -552,6 +553,7 @@ class Engine:
     def cancel(self,t,link):
         if link:self.api.cancel(t['symbol'],link)
     def place_tp(self,t,q,p):
+        if t.get('ladder_unbounded'):raise RuntimeError('Финальный тейк запрещён для V10.5')
         t['tp_seq']+=1;link=t['base']+'t'+str(t['tp_seq'])
         t['links'].append(link);t['tp_links'].append(link)
         t['tp_state']='intent';t['tp_intent_at']=time.time();t['target']=fmt(p)
@@ -596,7 +598,7 @@ class Engine:
         # original averaging logic remains enabled until a profit lock.
         goal=dec(t.get('floor_goal'))
         if t.get('strategy_version',7)>=8:
-            goal=max(goal,eligible_lock(q,side,cash,taker,tick,bid,ask,last,V10_LOCK_LEVELS if t.get('strategy_version',7)>=10 else LOCK_LEVELS))
+            goal=max(goal,uncapped_lock(q,side,cash,taker,tick,bid,ask,last) if t.get('ladder_unbounded') else eligible_lock(q,side,cash,taker,tick,bid,ask,last,V10_LOCK_LEVELS if t.get('strategy_version',7)>=10 else LOCK_LEVELS))
         # Never downgrade a positive stage already confirmed by a previous V8.
         goal=max(goal,dec(t.get('confirmed_floor')),ZERO)
         if goal>dec(t.get('floor_goal')):
@@ -772,7 +774,7 @@ class Engine:
         avg_fills=[x for x in ex if t['avg_link'] and x.get('orderLinkId')==t['avg_link']]
         if avg_fills and not t['avg_notified']:
             t['avg_notified']=True;self.save()
-            self.push(f"➕ DEMO | {sym}: усреднение исполнено (частично или полностью). Пересчитываю тейк.")
+            self.push(f"➕ DEMO | {sym}: усреднение исполнено (частично или полностью). Пересчитываю защиту и параметры выхода.")
         entry_live=next((x for x in orders if x.get('orderLinkId')==t['entry']),None)
         if not t['initial'] and entry_fills and not entry_live:
             eq=sum((dec(x['execQty']) for x in entry_fills),ZERO)
@@ -854,7 +856,7 @@ class Engine:
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
                         averaged=bool(avg_fills),closed_at=closed_at,duration=max(0,closed_at-entered_at),signal_id=t['signal_id'],circles=t.get('circles',1),
                         strategy_version=t.get('strategy_version',7),risk_version=t.get('risk_version',9),floor_goal=t.get('floor_goal','0'),
-                        loss_floor=fmt(cycle_loss_floor(t)),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
+                        loss_floor=fmt(cycle_loss_floor(t)),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
             self.s['closed'].append(result)
@@ -870,7 +872,7 @@ class Engine:
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             dur=self.duration_text(result['duration'])
             v=t.get('strategy_version',7)
-            display_v='10.4' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else str(v)
+            display_v='10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else str(v)
             if hard_stop:
                 self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
             elif cash>=ZERO:
@@ -903,7 +905,7 @@ class Engine:
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             mark='🟢' if t['side']=='Buy' else '🔴'
             v=t.get('strategy_version',7)
-            display_v='10.4' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else str(v)
+            display_v='10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else str(v)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
             self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
@@ -913,6 +915,16 @@ class Engine:
         quote=self.api.ticker(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0:return
         if self.profit_protection(t,q,cash,quote,orders):return
+        if t.get('ladder_unbounded'):
+            # New reservations have no final limit TP. The only exit is the
+            # independently confirmed reduce-only protection, or manual close.
+            # A stored TP intent would contradict this cohort: never silently
+            # cancel a live order or let automatic recovery bypass it.
+            if t.get('tp_links'):
+                self.trade_stop(t,f'{sym}: неожиданный тейк в цикле V10.5; нужна сверка.',False);return
+            if t['avg_state']=='none' and t['initial'] and not entry_live and self.s['enabled'] and not dec(t.get('floor_goal')) and t.get('risk_ready'):
+                self.place_average(t,bid,ask)
+            self.save();return
         target=exit_price(q,t['side'],cash,t['maker'],t['tick'],cycle_target)
         # If target is already marketable, keep PostOnly and quote at / beyond touch.
         target=ceil_step(max(target,ask,bid+dec(t['tick'])),t['tick']) if t['side']=='Buy' else floor_step(min(target,bid,ask-dec(t['tick'])),t['tick'])
@@ -1021,7 +1033,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            return f'▶️ DEMO/Cross V10.4: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥1 млн USDT · фильтр спреда выключен · новые стопы −$8 (старые −$39) · лестница до $10 (новые сделки) · один подтверждённый повтор.'
+            return f'▶️ DEMO/Cross V10.5: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥1 млн USDT · фильтр спреда выключен · новые стопы −$8 (старые сохраняют свой) · лестница без потолка (новые сделки) · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.s['recovery']=None;self.last_error=''
             self.recovery_good=0;self.s['retry_pending'].clear();self.save()
@@ -1040,7 +1052,7 @@ class Engine:
             lines=[]
             for p in pos:
                 sym=p['symbol'];t=self.s['trade'].get(sym)
-                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {t.get('target') if t else 'сторонняя позиция'}\nСтоп: {t.get('confirmed_floor') if t and t.get('risk_ready') else 'не подтверждён'} USDT · запрос {fmt(max(dec(t.get('floor_goal')),ZERO)) if t and dec(t.get('floor_goal'))>ZERO else fmt(cycle_loss_floor(t)) if t else '—'} · {t.get('stop_state','нет') if t else '—'}")
+                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {('без лимитки (лестница)' if t.get('ladder_unbounded') else t.get('target')) if t else 'сторонняя позиция'}\nСтоп: {t.get('confirmed_floor') if t and t.get('risk_ready') else 'не подтверждён'} USDT · запрос {fmt(max(dec(t.get('floor_goal')),ZERO)) if t and dec(t.get('floor_goal'))>ZERO else fmt(cycle_loss_floor(t)) if t else '—'} · {t.get('stop_state','нет') if t else '—'}")
             return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
         if text in ('📊 Статистика','/stats'):
             cl=self.s['closed'];n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
@@ -1062,20 +1074,22 @@ class Engine:
             by_signal+=f'\nV9 (закрыто с новой защитой): {len(v9)} · PnL {v9pnl:+.4f} USDT · отрицательные защитные выходы {sum(bool(x.get("protective_exit")) and dec(x["pnl"])<ZERO for x in v9)}'
             v10=[x for x in cl if x.get('strategy_version')==10]
             by_signal+=f'\nV10 (закрыто): {len(v10)} · PnL {sum((dec(x["pnl"]) for x in v10),ZERO):+.4f} USDT · стоп-лоссов {sum(bool(x.get("hard_stop_exit")) for x in v10)}'
-            v104=[x for x in cl if x.get('loss_floor')==fmt(NEW_LOSS_FLOOR)]
+            v104=[x for x in cl if x.get('loss_floor')==fmt(NEW_LOSS_FLOOR) and not x.get('ladder_unbounded')]
             by_signal+=f'\nV10.4 (стоп −8, закрыто): {len(v104)} · PnL {sum((dec(x["pnl"]) for x in v104),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v104)}'
+            v105=[x for x in cl if x.get('ladder_unbounded')]
+            by_signal+=f'\nV10.5 (без потолка, закрыто): {len(v105)} · PnL {sum((dec(x["pnl"]) for x in v105),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v105)}'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             if self.s['unreconciled_closed']:note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.s['unreconciled_closed'])} (не включены в итог)."
             return f"📊 СТАТИСТИКА · DEMO CROSS\n━━━━━━━━━━━━━━\n{self.period_stats(cl)}\n\nОбщий винрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nОборот 24ч ≥1 млн USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Стоп новых циклов −8 USDT; старые −39 USDT. Фактический итог может отличаться."
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nОборот 24ч ≥1 млн USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Стоп новых циклов −8 USDT; старые сохраняют свой порог. Фактический итог может отличаться."
             msg+='\n'+self.status_lines()
             rc=self.s['retry_counts']
             msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
-            msg+='\nЛестница новых сделок до $10; 1 повтор на новом сигнале того же направления после подтверждённого нулевого входа (≤60 сек).'
+            msg+='\nV10.5: лестница новых сделок без потолка; 1 повтор на новом сигнале того же направления после подтверждённого нулевого входа (≤60 сек).'
             if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO V10.4 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп новых −$8 (старых −$39) · лестница до $10 · {COOLDOWN_MINUTES} мин · оборот ≥1 млн USDT/24ч · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V10.5 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп новых −$8 (старых — прежний) · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥1 млн USDT/24ч · спред без фильтра\nУправление кнопками ниже."

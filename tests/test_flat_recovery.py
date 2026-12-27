@@ -12,6 +12,7 @@ class FlatRecoveryTest(unittest.TestCase):
         self.api=Fake();self.notes=[];self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
     def tearDown(self):
         self.store.close();self.d.cleanup()
+    @patch('engine.NEW_UNCAPPED',False) # historical TP-versus-stop race
     def open(self):
         self.e.handle_message(1,time.time(),'🟢 IDOLUSDT up to 3.5%')
         self.e.tick();self.e.tick()

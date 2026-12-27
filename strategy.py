@@ -18,9 +18,10 @@ FINAL_TARGET=D('.80') # retained for V8/V9 cycles
 V10_FINAL_TARGET=D('10.00')
 RETRY_WINDOW_SECONDS=60
 LOSS_FLOOR=D('-39') # legacy cycles, preserved across upgrades
-NEW_LOSS_FLOOR=D('-8') # new V10.4 cycles only; modeled net trigger, not guarantee
+NEW_LOSS_FLOOR=D('-8') # new V10.4+ cycles only; modeled net trigger, not guarantee
 LOSS_BUDGET=D('-40')
 LOCK_LEVELS=(D('.30'),D('.50')) # retained for V8/V9 cycles
+NEW_UNCAPPED=True # only new V10.5 reservations
 V10_LOCK_LEVELS=LOCK_LEVELS+(D('.80'),D('1.00'))+tuple(D(i)/2 for i in range(3,20))
 ACTIVATION_GAP=D('.10')
 STOP_SLIP=D('.0005')
@@ -143,3 +144,27 @@ def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS):
         valid=(trigger+k<=l and trigger+k<=b) if side=='Buy' else (trigger-k>=l and trigger-k>=a)
         if trigger>0 and valid and net>=floor+ACTIVATION_GAP and est>=floor+STOP_CUSHION:return floor
     return ZERO
+
+def uncapped_lock(qty,side,cash,taker,tick,bid,ask,last):
+    """Largest feasible discrete positive floor, without a finite ladder.
+    Use executable quote, fees, slippage cushion and exchange tick constraints.
+    The continuous upper bound avoids scanning thousands of half-dollar levels.
+    """
+    q,c,f,k,b,a,l=map(dec,(qty,cash,taker,tick,bid,ask,last))
+    if not (q>0 and k>0 and b>0 and a>=b and l>0):return ZERO
+    touch=b if side=='Buy' else a
+    slip=1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP
+    boundary=floor_step(min(b,l)-k,k) if side=='Buy' else ceil_step(max(a,l)+k,k)
+    if boundary<=0:return ZERO
+    cap=min(exit_net(q,side,c,touch,f)-ACTIVATION_GAP,
+            exit_net(q,side,c,touch*slip,f)-STOP_CUSHION,
+            exit_net(q,side,c,boundary*slip,f))
+    if cap>=D('1'):
+        candidate=floor_step(cap,D('.50'))
+        if eligible_lock(q,side,c,f,k,b,a,l,(candidate,))==candidate:return candidate
+        # At exact decimal/rounding boundaries the adjacent lower step is safe
+        # only if independently verified. Never invent a protection level.
+        if candidate>D('1'):
+            candidate-=D('.50')
+            if eligible_lock(q,side,c,f,k,b,a,l,(candidate,))==candidate:return candidate
+    return eligible_lock(q,side,c,f,k,b,a,l,(D('.30'),D('.50'),D('.80'),D('1.00')))

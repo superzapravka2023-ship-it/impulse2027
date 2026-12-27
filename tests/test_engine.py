@@ -1,4 +1,5 @@
 import unittest,tempfile,time
+from unittest.mock import patch
 from strategy import *
 from engine import Engine
 from state import Store
@@ -81,6 +82,7 @@ class EngineTest(unittest.TestCase):
     def test_duplicate(self):
         self.signal(1);self.signal(1)
         self.assertEqual(len(self.api.created),1)
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_tp_and_average(self):
         self.signal(1);self.e.tick();self.e.tick()
         t=self.e.s['trade']['AUSDT']
@@ -92,6 +94,7 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(t['avg_notified']);self.assertLess(D(tp['price']),old)
         self.assertEqual(D(tp['qty']),D(self.api.ps['AUSDT']['size']))
         self.assertEqual(len([o for o in self.api.created if o[3].endswith('a')]),1)
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_exit_cancels_average(self):
         self.signal(1);self.e.tick();self.e.tick()
         t=self.e.s['trade']['AUSDT'];tp=self.api.os[t['tp_links'][0]]
@@ -100,6 +103,7 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn(t['avg_link'],self.api.os)
         self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
         self.assertEqual(len(self.e.s['trade']),0);self.assertGreaterEqual(D(self.e.s['closed'][0]['pnl']),D('.30'))
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_short_orders(self):
         self.signal(1,side='Sell');self.e.tick();self.e.tick()
         t=self.e.s['trade']['AUSDT'];tp=self.api.os[t['tp_links'][0]];avg=self.api.os[t['avg_link']]
@@ -114,11 +118,13 @@ class EngineTest(unittest.TestCase):
         self.api.fail_create=True;self.signal(1)
         self.assertIn('AUSDT',self.e.s['trade']);self.assertFalse(self.e.s['enabled'])
         self.signal(2);self.assertEqual(len(self.api.created),1)
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_funding_reprice(self):
         self.signal(1);self.e.tick();self.e.tick()
         t=self.e.s['trade']['AUSDT'];tp=self.api.os[t['tp_links'][0]];old=D(tp['price'])
         self.api.fund=[dict(symbol='AUSDT',transactionTime=str(int(time.time()*1000)),id='f1',funding='-.05')]
         self.e.funding_at=0;self.e.tick();self.assertGreater(D(tp['price']),old)
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_paused_keeps_tp(self):
         self.signal(1);self.e.tick();self.e.tick();t=self.e.s['trade']['AUSDT']
         self.e.command('/pause')
@@ -386,6 +392,7 @@ class EngineTest(unittest.TestCase):
     def opened(self,side='Buy'):
         self.signal(1,side=side);self.e.tick();self.e.tick()
         return self.e.s['trade']['AUSDT']
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_v10_final_target_is_1000(self):
         t=self.opened();tp=self.api.os[t['tp_links'][0]]
         q=D(tp['qty']);self.assertGreaterEqual(exit_net(q,'Buy',D(t['cash']),D(tp['price']),D(t['maker'])),D('10.00'))
@@ -540,6 +547,7 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(self.api.market_exits)
         self.e.tick();self.assertEqual(len(self.api.market_exits),1)
         self.assertNotIn('AUSDT',self.api.ps)
+    @patch('engine.NEW_UNCAPPED',False) # pre-V10.5 cohort
     def test_hard_stop_not_cancelled_by_pause_or_profit_take(self):
         t=self.opened();link=t['stop_link'];self.e.command('/pause')
         self.assertIn(link,self.api.os);self.assertEqual(D(t['confirmed_floor']),NEW_LOSS_FLOOR)

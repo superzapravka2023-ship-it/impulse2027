@@ -16,11 +16,11 @@ class CohortTests(unittest.TestCase):
         c,d=('🟢','up') if side=='Buy' else ('🔴','down')
         self.e.handle_message(i,time.time(),f'{c} {symbol} {d} to 3.5%')
     def open(self,i,symbol,side='Buy',legacy=False):
-        with patch('engine.NEW_LOSS_FLOOR',LOSS_FLOOR if legacy else NEW_LOSS_FLOOR):
+        with patch('engine.NEW_LOSS_FLOOR',LOSS_FLOOR if legacy else NEW_LOSS_FLOOR), patch('engine.NEW_UNCAPPED',not legacy):
             self.sig(i,symbol,side)
         self.e.tick();self.e.tick()
         t=self.e.s['trade'][symbol]
-        if legacy:t.pop('loss_floor') # V10.3 snapshot truly lacks the field.
+        if legacy:t.pop('loss_floor');t.pop('ladder_unbounded') # V10.3 snapshot truly lacks the field.
         return t
     def restart(self):
         self.store.save();self.store.close();self.store=Store(self.d.name,'demo')
@@ -72,7 +72,7 @@ class CohortTests(unittest.TestCase):
         self.assertEqual(self.e.s['closed'][-1]['loss_floor'],'-8')
         self.assertTrue(self.e.s['closed'][-1]['hard_stop_exit'])
         self.assertTrue(any('STOP-LOSS' in n and 'Расчётный стоп: -8 USDT' in n for n in self.notes))
-        self.assertIn('V10.4 (стоп −8, закрыто): 1',self.e.command('/stats'))
+        self.assertIn('V10.5 (без потолка, закрыто): 1',self.e.command('/stats'))
     def test_pending_legacy_entry_remains_legacy(self):
         self.api.fail_create=True
         self.sig(1,'OLDUSDT');t=self.e.s['trade']['OLDUSDT'];t.pop('loss_floor')
