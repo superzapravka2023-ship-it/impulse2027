@@ -7,11 +7,17 @@ class ApiError(RuntimeError):
     def __init__(self,code,msg):
         self.code=code
         super().__init__(f'Bybit {code}: {str(msg)[:180]}')
+class TransportError(RuntimeError):
+    def __init__(self,kind,retryable=True):
+        self.retryable=retryable
+        super().__init__('Bybit transport/response error: '+kind)
 class Bybit:
     def __init__(self,key,secret):
         self.key=key;self.secret=secret.encode()
-        self.offset=0
+        self.offset=0;self.blocked_until=0;self.blocked_retryable=True
     def call(self,path,params=None,post=False,allow=()):
+        if time.monotonic()<self.blocked_until:
+            raise TransportError('API backoff',self.blocked_retryable)
         params=params or {}
         payload=json.dumps(params,separators=(',',':'),ensure_ascii=False) if post else urllib.parse.urlencode(params)
         ts=str(int(time.time()*1000)+self.offset)
@@ -24,10 +30,20 @@ class Bybit:
         # Never retry order-creating calls blindly. Reconcile by orderLinkId.
         try:
             with urllib.request.urlopen(req,timeout=7) as f: data=json.load(f)
+        except urllib.error.HTTPError as e:
+            # Honor Bybit frequency protection. A 403 may also be access
+            # denial, so wait at least ten minutes and require manual review.
+            if e.code in (403,429):
+                self.blocked_until=time.monotonic()+(600 if e.code==403 else 30)
+                self.blocked_retryable=e.code==429
+            raise TransportError('HTTP '+str(e.code),retryable=e.code in (408,429,500,502,503,504)) from None
         except (OSError,ValueError) as e:
-            raise RuntimeError('Bybit transport/response error: '+type(e).__name__) from None
+            raise TransportError(type(e).__name__) from None
         code=int(data.get('retCode',-1))
-        if code!=0 and code not in allow:raise ApiError(code,data.get('retMsg','unknown'))
+        if code!=0 and code not in allow:
+            if code==10006:
+                self.blocked_until=time.monotonic()+5;self.blocked_retryable=True
+            raise ApiError(code,data.get('retMsg','unknown'))
         return data.get('result') or {}
     def pages(self,path,params):
         rows=[];cursor=None
@@ -35,7 +51,9 @@ class Bybit:
             p=dict(params)
             if cursor:p['cursor']=cursor
             r=self.call(path,p)
-            rows.extend(r.get('list',[]))
+            if not isinstance(r.get('list'),list):
+                raise TransportError('missing or invalid list')
+            rows.extend(r['list'])
             nxt=r.get('nextPageCursor')
             if not nxt:return rows
             if nxt==cursor:raise RuntimeError('Bybit pagination loop')

@@ -1,7 +1,7 @@
 import unittest,tempfile,time
 from unittest.mock import patch
 from strategy import D,STOP_SLIP,ledger
-from engine import Engine
+from engine import Engine, StatusNotice
 from state import Store
 from bybit import ApiError
 from test_engine import Fake
@@ -46,7 +46,20 @@ class FlatRecoveryTest(unittest.TestCase):
         self.assertEqual(D(self.e.s['closed'][0]['pnl']),ledger(self.api.ex)[1])
         self.assertFalse(self.e.s['enabled'])
         self.assertIn('разрешены',self.e.command('/trade'))
-        self.assertEqual(len(self.notes),2);self.assertIn('💰 TAKE',self.notes[-1])
+        trade_notes=[n for n in self.notes if not isinstance(n,StatusNotice)]
+        self.assertEqual(len(trade_notes),2);self.assertIn('💰 TAKE',trade_notes[-1])
+    def test_110017_automatic_resume_after_verified_release(self):
+        t=self.race()
+        self.e.tick();t['settle_since']=time.time()-10;self.e.tick()
+        self.assertNotIn('IDOLUSDT',self.e.s['trade'])
+        self.assertFalse(self.e.s['enabled'])
+        self.e.recovery_next=0;self.e.tick()
+        self.assertFalse(self.e.s['enabled'])
+        self.e.recovery_next=0;self.e.tick()
+        self.assertTrue(self.e.s['enabled'])
+        notices=[n for n in self.notes if isinstance(n,StatusNotice)]
+        self.assertEqual(len(notices),2);self.assertIn('Входы разрешены',notices[-1])
+        self.assertEqual(len(self.e.s['closed']),1)
     def legacy_race(self):
         t=self.race()
         # V10 archive persisted the intent but NOT the definitive code.
@@ -75,7 +88,7 @@ class FlatRecoveryTest(unittest.TestCase):
             self.assertEqual(len(self.e.s['closed']),1)
             self.assertEqual(D(self.e.s['closed'][0]['pnl']),ledger(self.api.ex)[1])
             self.assertIn('разрешены',self.e.command('/trade'))
-            self.assertEqual(len(self.notes),2)
+            self.assertEqual(len([n for n in self.notes if not isinstance(n,StatusNotice)]),2)
     def test_legacy_acknowledged_stop_is_not_assumed_absent(self):
         t=self.legacy_race();t.setdefault('order_ids',{})['acknowledged']=t['stop_link']
         self.e.tick()

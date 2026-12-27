@@ -2,7 +2,7 @@
 import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,urllib.parse,html
 from pathlib import Path
 from bybit import Bybit
-from engine import Engine
+from engine import Engine, StatusNotice
 from state import Store
 from strategy import SOURCE,COOLDOWN_SECONDS
 
@@ -45,9 +45,25 @@ class TG:
         rendered='<b>'+html.escape(head)+'</b>'+(sep+html.escape(body) if sep else '')
         self.api('sendMessage',{'chat_id':self.admin,'text':rendered,'parse_mode':'HTML','reply_markup':MENU,'link_preview_options':{'is_disabled':True}})
     def notify_loop(self):
+        # Status transitions are persisted by Engine. Keep their relative
+        # order and retry delivery without blocking the execution engine.
+        from collections import deque
+        pending=deque();next_send=0
         while not stop.is_set() or not self.outgoing.empty():
+            if pending and time.monotonic()>=next_send:
+                text=pending[0]
+                try:
+                    self.send(text)
+                    self.incoming.put(('notice_ack',text.notice_id))
+                    pending.popleft();next_send=0
+                except Exception as e:
+                    LOG.warning('Status notification not delivered, retry after 15s: %s',e)
+                    next_send=time.monotonic()+15
             try:text=self.outgoing.get(timeout=.5)
             except queue.Empty:continue
+            if isinstance(text,StatusNotice):
+                pending.append(text)
+                continue
             try:self.send(text)
             except Exception as e:LOG.warning('Notification not delivered: %s',str(e))
     def command_loop(self):
@@ -131,13 +147,17 @@ def run():
     tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age)
     for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
         threading.Thread(target=f,args=args,daemon=True).start()
+    # A running persisted state must pass reconciliation after restart
+    # as well. An old/manual disabled state remains disabled.
+    if store.data['enabled']:
+        engine.fault('Перезапуск сервиса Railway: сверка сохранённого состояния',True)
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V10.2 Cross: ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V10.3 Cross: ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
-        engine.stop('Настройка Bybit: '+str(e))
-    next_tick=0;last_err=0
+        engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
+    next_tick=0
     try:
         while not stop.is_set():
             try:evt=incoming.get(timeout=.15)
@@ -153,21 +173,17 @@ def run():
                                      ('Новые входы разрешены.' if evt[1] and store.data['enabled'] and engine.ready else 'Текущие тейки и защита обслуживаются.'))
                     elif evt[0]=='command':
                         outgoing.put(engine.command(evt[1]))
+                    elif evt[0]=='notice_ack':
+                        engine.ack_notice(evt[1])
                 if time.monotonic()>=next_tick:
-                    if engine.ready or store.data['trade']:
+                    if engine.ready or store.data['trade'] or store.data.get('recovery'):
                         engine.tick()
                     next_tick=time.monotonic()+1.0
             except Exception as e:
-                # Keep previous exchange resting orders intact. Transport issues pause new entries
-                # until a successful refresh and manual start.
-                if time.time()-last_err>60:
-                    engine.warn('mainloop',f'Ошибка API/сверки: {e}; новый вход будет проверен заново.',60);last_err=time.time()
-                engine.ready=False
+                # Preserve all exchange orders and reservations; the
+                # recovery state machine is the only automatic re-enable.
+                engine.stop('Ошибка API/сверки: '+str(e),engine.transient(e))
                 next_tick=time.monotonic()+2
-                # A successful read-only boot recovers transport unless an unresolved stop exists.
-                if not engine.last_error:
-                    try:engine.boot()
-                    except Exception:pass
     finally:
         engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
 
