@@ -18,7 +18,8 @@ FINAL_TARGET=D('.80') # retained for V8/V9 cycles
 V10_FINAL_TARGET=D('10.00')
 RETRY_WINDOW_SECONDS=60
 LOSS_FLOOR=D('-39') # legacy cycles, preserved across upgrades
-NEW_LOSS_FLOOR=D('-8') # new V10.4+ cycles only; modeled net trigger, not guarantee
+PREVIOUS_LOSS_FLOOR=D('-8') # historical V10.4–10.6
+NEW_LOSS_FLOOR=D('-50') # V10.7, including migrated owned cycles; modeled trigger
 LOSS_BUDGET=D('-40')
 LOCK_LEVELS=(D('.30'),D('.50')) # retained for V8/V9 cycles
 NEW_UNCAPPED=True # only new V10.5 reservations
@@ -34,9 +35,9 @@ def dec(v):
     return D(str(v)) if v not in ('',None) else ZERO
 
 def cycle_loss_floor(trade):
-    # Old saved cycles never inherit the new default. Persisted values are validated.
+    # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
-    if floor not in (LOSS_FLOOR,NEW_LOSS_FLOOR):
+    if floor not in (LOSS_FLOOR,PREVIOUS_LOSS_FLOOR,NEW_LOSS_FLOOR):
         raise ValueError('Некорректный сохранённый стоп цикла')
     return floor
 

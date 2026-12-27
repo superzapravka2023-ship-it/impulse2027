@@ -196,7 +196,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V10.6 Cross (стратегия V10.5, график): ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V10.7 Cross (стоп −50, график): ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
     next_tick=0

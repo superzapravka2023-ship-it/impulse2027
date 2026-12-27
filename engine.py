@@ -50,15 +50,20 @@ class Engine:
                 t.setdefault('stop_links',[]);t.setdefault('stop_seq',0);t.setdefault('stop_link',None)
                 t.setdefault('floor_goal','0');t.setdefault('confirmed_floor','0');t.setdefault('stop_state','none')
                 t.setdefault('taker','.00055')
-        # V10.4: pin the loss floor to each saved cycle, including pending
-        # entries. On the first upgrade all preexisting cycles retain -39.
-        # Do not overwrite positive protection or the exchange order IDs.
+        # V10.7: explicitly migrate the risk floor of every owned saved cycle.
+        # Keep the existing exchange link (and any positive protection).
+        # Persist intent before API calls. Never claim confirmation until a
+        # subsequent exchange snapshot confirms the actual trigger and size.
         for t in self.s['trade'].values():
-            if 'loss_floor' not in t:
-                t['loss_floor']=fmt(LOSS_FLOOR)
+            old=cycle_loss_floor(t)
+            if old!=NEW_LOSS_FLOOR or 'loss_floor' not in t:
+                t['loss_migration_from']=fmt(old)
+                t['loss_migration_pending']=True
+                t['loss_floor']=fmt(NEW_LOSS_FLOOR)
+                LOG.info('V10.7 LOSS MIGRATION %s: %s → %s',t['symbol'],old,NEW_LOSS_FLOOR)
+            if t.get('loss_migration_pending'):
                 t['risk_ready']=False
                 self.s['v9_migration_pending']=True
-            cycle_loss_floor(t)
         self.save()
         for notice in self.s['status_outbox']:
             self.dispatch_notice(notice)
@@ -605,6 +610,11 @@ class Engine:
             t['floor_goal']=fmt(goal);self.save()
         hard_floor=cycle_loss_floor(t)
         floor=goal if goal>ZERO else hard_floor
+        migrating=bool(t.get('loss_migration_pending'))
+        # Only the deliberate hard-floor migration may loosen a negative stop.
+        # Positive confirmed/requested steps and exits already in flight are
+        # never weakened or reversed.
+        widen=migrating and goal<=ZERO and not t.get('stop_exit_pending')
         def cancel_add():
             if t.get('avg_link') and (any(o.get('orderLinkId')==t['avg_link'] for o in orders)
                        or t.get('avg_state') in ('intent','submitted')):
@@ -617,7 +627,8 @@ class Engine:
             # If a long has already realized enough cash that even a price
             # of zero cannot breach its floor, no new conditional is needed.
             if side=='Buy' and cash>=floor:
-                t['risk_ready']=True;self.save();return False
+                t['risk_ready']=True
+                t.pop('loss_migration_pending',None);self.save();return False
             self.trade_stop(t,f'{sym}: защитная цена некорректна; проверьте позицию.',False);return True
         active=t.get('stop_link')
         live=next((o for o in orders if o.get('orderLinkId')==active),None) if active else None
@@ -653,7 +664,7 @@ class Engine:
                 # A hard stop must cover the actual position size, and
                 # remain at least as protective as the cycle's hard floor after fees/funding.
                 hard_meets=(old>=hard_target if side=='Buy' else old<=hard_target) and leaves==q
-                t['risk_ready']=hard_meets
+                t['risk_ready']=hard_meets and not migrating
                 if t.get('stop_exit_pending'):
                     cancel_add()
                     # Previous stop cancellation was requested after a
@@ -664,20 +675,24 @@ class Engine:
                         try:self.cancel(t,active)
                         except Exception:self.warn('risk-cancel:'+sym,f'{sym}: отмена старого защитного ордера не подтверждена.')
                     t['risk_ready']=False;return True
-                meets=(old>=target if side=='Buy' else old<=target) and leaves==q
+                meets=(old==target if widen else (old>=target if side=='Buy' else old<=target)) and leaves==q
                 if meets:
                     t['stop_state']='live';t['stop_price']=fmt(old)
                     t.pop('stop_amend_at',None)
                     previous=dec(t.get('confirmed_floor'))
                     # First negative stop also needs a confirmation notification;
                     # V8 used zero as the initial placeholder, not a real stop.
-                    if not t.get('v9_stop_confirmed') or floor>previous:
+                    if migrating or not t.get('v9_stop_confirmed') or floor>previous:
                         t['v9_stop_confirmed']=True;t['confirmed_floor']=fmt(floor);self.save()
                         self.push(f'🛡 DEMO | {sym}: стоп {floor:+.2f} USDT подтверждён биржей. Триггер {fmt(old)}. Исполнение по рынку, сумма не гарантирована.')
+                    if migrating:
+                        t.pop('loss_migration_pending',None)
+                        LOG.info('V10.7 LOSS MIGRATION CONFIRMED %s: floor=%s trigger=%s qty=%s',sym,floor,old,q)
+                    t['risk_ready']=hard_meets
                     self.save();return False
                 # Preserve the more protective existing price, even if fees
                 # or partial exits would justify loosening it.
-                target=max(old,target) if side=='Buy' else min(old,target)
+                if not widen:target=max(old,target) if side=='Buy' else min(old,target)
                 safe=(target+tick<=last and target+tick<=bid) if side=='Buy' else (target-tick>=last and target-tick>=ask)
                 if not safe:
                     # The old stop can be too small or too distant after a
@@ -856,7 +871,7 @@ class Engine:
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
                         averaged=bool(avg_fills),closed_at=closed_at,duration=max(0,closed_at-entered_at),signal_id=t['signal_id'],circles=t.get('circles',1),
                         strategy_version=t.get('strategy_version',7),risk_version=t.get('risk_version',9),floor_goal=t.get('floor_goal','0'),
-                        loss_floor=fmt(cycle_loss_floor(t)),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
+                        loss_floor=fmt(cycle_loss_floor(t)),loss_migration_unconfirmed=bool(t.get('loss_migration_pending')),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
             self.s['closed'].append(result)
@@ -872,9 +887,10 @@ class Engine:
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             dur=self.duration_text(result['duration'])
             v=t.get('strategy_version',7)
-            display_v='10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else str(v)
+            display_v='10.7' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
             if hard_stop:
-                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
+                migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
+                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
             elif cash>=ZERO:
                 stage=dec(t.get('confirmed_floor'))
                 final=V10_FINAL_TARGET if v>=10 else (FINAL_TARGET if v>=8 else TARGET)
@@ -905,7 +921,7 @@ class Engine:
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             mark='🟢' if t['side']=='Buy' else '🔴'
             v=t.get('strategy_version',7)
-            display_v='10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else str(v)
+            display_v='10.7' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
             self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
@@ -1033,7 +1049,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            return f'▶️ DEMO/Cross V10.5: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥1 млн USDT · фильтр спреда выключен · новые стопы −$8 (старые сохраняют свой) · лестница без потолка (новые сделки) · один подтверждённый повтор.'
+            return f'▶️ DEMO/Cross V10.7: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥1 млн USDT · фильтр спреда выключен · стоп −$50 (все собственные циклы) · лестница без потолка (новые сделки) · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.s['recovery']=None;self.last_error=''
             self.recovery_good=0;self.s['retry_pending'].clear();self.save()
@@ -1052,7 +1068,7 @@ class Engine:
             lines=[]
             for p in pos:
                 sym=p['symbol'];t=self.s['trade'].get(sym)
-                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {('без лимитки (лестница)' if t.get('ladder_unbounded') else t.get('target')) if t else 'сторонняя позиция'}\nСтоп: {t.get('confirmed_floor') if t and t.get('risk_ready') else 'не подтверждён'} USDT · запрос {fmt(max(dec(t.get('floor_goal')),ZERO)) if t and dec(t.get('floor_goal'))>ZERO else fmt(cycle_loss_floor(t)) if t else '—'} · {t.get('stop_state','нет') if t else '—'}")
+                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {('без лимитки (лестница)' if t.get('ladder_unbounded') else t.get('target')) if t else 'сторонняя позиция'}\nСтоп: {t.get('confirmed_floor') if t and t.get('risk_ready') else 'перенос: ожидаю подтверждения' if t and t.get('loss_migration_pending') else 'не подтверждён'} USDT · запрос {fmt(max(dec(t.get('floor_goal')),ZERO)) if t and dec(t.get('floor_goal'))>ZERO else fmt(cycle_loss_floor(t)) if t else '—'} · {t.get('stop_state','нет') if t else '—'}")
             return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
         if text in ('📊 Статистика','/stats'):
             cl=self.s['closed'];n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
@@ -1074,17 +1090,19 @@ class Engine:
             by_signal+=f'\nV9 (закрыто с новой защитой): {len(v9)} · PnL {v9pnl:+.4f} USDT · отрицательные защитные выходы {sum(bool(x.get("protective_exit")) and dec(x["pnl"])<ZERO for x in v9)}'
             v10=[x for x in cl if x.get('strategy_version')==10]
             by_signal+=f'\nV10 (закрыто): {len(v10)} · PnL {sum((dec(x["pnl"]) for x in v10),ZERO):+.4f} USDT · стоп-лоссов {sum(bool(x.get("hard_stop_exit")) for x in v10)}'
-            v104=[x for x in cl if x.get('loss_floor')==fmt(NEW_LOSS_FLOOR) and not x.get('ladder_unbounded')]
+            v104=[x for x in cl if x.get('loss_floor')==fmt(PREVIOUS_LOSS_FLOOR) and not x.get('ladder_unbounded')]
             by_signal+=f'\nV10.4 (стоп −8, закрыто): {len(v104)} · PnL {sum((dec(x["pnl"]) for x in v104),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v104)}'
             v105=[x for x in cl if x.get('ladder_unbounded')]
             by_signal+=f'\nV10.5 (без потолка, закрыто): {len(v105)} · PnL {sum((dec(x["pnl"]) for x in v105),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v105)}'
+            v107=[x for x in cl if x.get('loss_floor')==fmt(NEW_LOSS_FLOOR)]
+            by_signal+=f'\nV10.7 (запрос −50, закрыто): {len(v107)} · PnL {sum((dec(x["pnl"]) for x in v107),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v107)}'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             if self.s['unreconciled_closed']:note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.s['unreconciled_closed'])} (не включены в итог)."
             return f"📊 СТАТИСТИКА · DEMO CROSS\n━━━━━━━━━━━━━━\n{self.period_stats(cl)}\n\nОбщий винрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
         if text in ('📡 Сигналы','/signals'):
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nОборот 24ч ≥1 млн USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Стоп новых циклов −8 USDT; старые сохраняют свой порог. Фактический итог может отличаться."
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nОборот 24ч ≥1 млн USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Стоп −50 USDT для всех собственных циклов; положительная защита сохраняется. Фактический итог может отличаться."
             msg+='\n'+self.status_lines()
             rc=self.s['retry_counts']
             msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
@@ -1092,4 +1110,4 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO V10.5 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп новых −$8 (старых — прежний) · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥1 млн USDT/24ч · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V10.7 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$50 (все собственные циклы) · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥1 млн USDT/24ч · спред без фильтра\nУправление кнопками ниже."

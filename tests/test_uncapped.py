@@ -32,7 +32,7 @@ class UncappedTests(unittest.TestCase):
         self.assertFalse(any(x[5] for x in self.api.created if x[0]==t['symbol']))
     def test_new_cycle_has_stop_and_one_average_but_no_take(self):
         t=self.open();self.assert_no_tp(t)
-        self.assertEqual(D(t['confirmed_floor']),D('-8'))
+        self.assertEqual(D(t['confirmed_floor']),NEW_LOSS_FLOOR)
         self.assertIn(t['avg_link'],self.api.os);self.assertTrue(self.e.recovery_verified())
         self.assertIn('без лимитки (лестница)',self.e.command('/positions'))
     def test_long_steps_beyond_10_same_stop_and_no_downgrade(self):
@@ -72,7 +72,7 @@ class UncappedTests(unittest.TestCase):
         t.pop('ladder_unbounded');t.pop('loss_floor') # Actual older snapshot
         self.restart();self.e.tick()
         t=self.e.s['trade']['OLDUSDT'];self.assertFalse(t.get('ladder_unbounded'))
-        self.assertEqual(t['loss_floor'],'-39');self.assertEqual(self.api.os[tp],old);self.assertEqual(self.api.os[stop],prot)
+        self.assertEqual(t['loss_floor'],'-50');self.assertEqual(self.api.os[tp],old);self.assertEqual(self.api.os[stop],prot)
     def test_pause_preserves_existing_high_stop(self):
         t=self.open();self.price(t,'12.25');self.e.tick();self.e.tick()
         stop=t['stop_link'];self.e.command('/pause');self.e.tick()
@@ -94,6 +94,6 @@ class UncappedTests(unittest.TestCase):
         orig=self.api.amend_stop
         def fail(*a):raise RuntimeError('transport')
         self.api.amend_stop=fail;self.e.tick()
-        self.assertEqual(D(t['confirmed_floor']),D('-8'));self.assert_no_tp(t)
+        self.assertEqual(D(t['confirmed_floor']),NEW_LOSS_FLOOR);self.assert_no_tp(t)
         self.api.amend_stop=orig;t['stop_amend_at']=0
         self.e.tick();self.e.tick();self.assertEqual(D(t['confirmed_floor']),D('20'))

@@ -494,7 +494,7 @@ class EngineTest(unittest.TestCase):
         self.e.tick();link=t['stop_link'];self.assertTrue(link)
         self.e.tick()
         self.assertFalse(self.e.s['v9_migration_pending'])
-        self.assertTrue(t['risk_ready']);self.assertEqual(D(t['confirmed_floor']),LOSS_FLOOR)
+        self.assertTrue(t['risk_ready']);self.assertEqual(D(t['confirmed_floor']),NEW_LOSS_FLOOR)
         self.assertIn('AUSDT',self.api.ps);self.assertIn(t['avg_link'],self.api.os)
         self.assertEqual(t['strategy_version'],8);self.assertEqual(t['risk_version'],9)
         self.assertFalse(self.api.market_exits)
@@ -507,7 +507,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(D(t['confirmed_floor']),D('.30'));self.assertEqual(len(self.api.stop_created),count)
         self.assertTrue(t['risk_ready'])
     def test_v9_migration_beyond_loss_limit_closes_market(self):
-        t=self.emulate_existing_v8(price='5.9')
+        t=self.emulate_existing_v8(price='4.8')
         self.e.tick()
         self.assertEqual(len(self.api.market_exits),1)
         self.assertNotIn('AUSDT',self.api.ps)
@@ -515,7 +515,7 @@ class EngineTest(unittest.TestCase):
         self.e.tick();self.e.tick();t['settle_since']=time.time()-10;self.e.tick()
         self.assertFalse(self.e.s['trade']);self.assertFalse(self.e.s['v9_migration_pending'])
         self.assertEqual(self.e.s['closed'][-1]['risk_version'],9)
-        self.assertLess(D(self.e.s['closed'][-1]['pnl']),D('-39'))
+        self.assertLess(D(self.e.s['closed'][-1]['pnl']),NEW_LOSS_FLOOR)
     def test_loss_stop_amended_after_average_and_matches_new_size(self):
         for side in ('Buy','Sell'):
             # Reset between subcases to avoid cross-contamination of active state.
@@ -541,7 +541,7 @@ class EngineTest(unittest.TestCase):
     def test_loss_stop_qty_race_breach_market_after_old_terminal(self):
         t=self.opened();link=t['stop_link'];avg=self.api.os[t['avg_link']]
         self.api.fill('AUSDT','Buy',avg['qty'],avg['price'],avg['orderLinkId'])
-        self.set_price('7.50','7.501')
+        self.set_price('7.30','7.301')
         self.e.tick()
         self.assertTrue(t['stop_exit_pending']);self.assertNotIn(link,self.api.os)
         self.assertFalse(self.api.market_exits)
@@ -570,7 +570,7 @@ class EngineTest(unittest.TestCase):
         self.set_price('9.00','9.001');self.e.tick();self.e.tick()
         t=self.e.s['trade']['AUSDT'];order=self.api.os[t['stop_link']]
         self.assertEqual(D(order['qty']),q)
-        self.assertGreaterEqual(exit_net(q,'Buy',D(t['cash']),D(order['triggerPrice'])*(1-STOP_SLIP),D('.00055')),LOSS_FLOOR)
+        self.assertGreaterEqual(exit_net(q,'Buy',D(t['cash']),D(order['triggerPrice'])*(1-STOP_SLIP),D('.00055')),NEW_LOSS_FLOOR)
         self.assertFalse(self.e.s['v9_migration_pending'])
     def test_v9_migration_from_paused_preserves_pause_but_places_stop(self):
         t=self.emulate_existing_v8(price='9.00')
