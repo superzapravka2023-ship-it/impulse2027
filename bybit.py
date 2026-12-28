@@ -12,8 +12,8 @@ class TransportError(RuntimeError):
         self.retryable=retryable
         super().__init__('Bybit transport/response error: '+kind)
 class Bybit:
-    def __init__(self,key,secret):
-        self.key=key;self.secret=secret.encode()
+    def __init__(self,key,secret,quote_feed=None):
+        self.key=key;self.secret=secret.encode();self.quote_feed=quote_feed
         self.offset=0;self.blocked_until=0;self.blocked_retryable=True
     def call(self,path,params=None,post=False,allow=()):
         if time.monotonic()<self.blocked_until:
@@ -90,6 +90,12 @@ class Bybit:
         a=self.call('/v5/market/tickers',{'category':'linear','symbol':s}).get('list',[])
         if not a:raise ValueError('Нет котировки')
         return a[0]
+    def management_ticker(self,s):
+        # Entry and final submission rechecks still use DEMO REST ticker.
+        # Public WS is only a fresh read-only quote for the main manage pass.
+        quote=self.quote_feed.get(s) if self.quote_feed else None
+        if quote is not None:return quote
+        return {**self.ticker(s),'_source':'REST'}
     def leverage(self,s):
         self.call('/v5/position/set-leverage',{'category':'linear','symbol':s,'buyLeverage':'5','sellLeverage':'5'},True,allow=(110043,))
     def fee(self,s):

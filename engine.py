@@ -436,7 +436,10 @@ class Engine:
             LOG.info('ENTRY RETRY %s (msg %s, previous %s)',sig.symbol,sig.message_id,retry['message_id'])
         self.s['trade'][sig.symbol]=t;self.save()
         try:
+            start_req=time.monotonic()
+            LOG.info('ENTRY_REQUEST %s signal_age_ms=%s',sig.symbol,int(1000*(time.time()-sig.epoch)))
             response=self.api.create(sig.symbol,sig.side,fmt(qty),link)
+            LOG.info('ENTRY_ACK %s request_ms=%s',sig.symbol,int(1000*(time.monotonic()-start_req)))
             if response.get('orderId'):t['order_ids']={response['orderId']:link}
             t['entry_state']='submitted';self.save()
         except ApiError as e:
@@ -825,6 +828,43 @@ class Engine:
             self.trade_stop(t,f'{sym}: Time Stop не подтверждён ({e.code}); сверка по ID.',e.code not in (10003,10004,10005,10007,10008,10009,10010,10024,10027,10028))
         except Exception as e:
             self.trade_stop(t,f'{sym}: Time Stop не подтверждён; сверка по ID. {type(e).__name__}',not isinstance(e,TransportError) or e.retryable)
+    def activation_goal(self,t,q,cash,quote):
+        bid,ask,last=map(dec,(quote.get('bid1Price'),quote.get('ask1Price'),quote.get('lastPrice')))
+        if not all(v.is_finite() for v in (bid,ask,last)) or not (0<bid<=ask and last>0):return ZERO
+        if t.get('strategy_version',7)<8:return ZERO
+        side=t['side'];taker=dec(t.get('taker','.00055'));tick=dec(t['tick'])
+        gap=ACTIVATION_GAP if self.is_negative_timer(t) else LEGACY_ACTIVATION_GAP
+        if t.get('ladder_unbounded'):
+            return uncapped_lock(q,side,cash,taker,tick,bid,ask,last,gap)
+        return eligible_lock(q,side,cash,taker,tick,bid,ask,last,V10_LOCK_LEVELS if t.get('strategy_version',7)>=10 else LOCK_LEVELS,gap)
+    def fast_priority(self,feed):
+        # Read-only wake hints, never submit anything here. The owner thread
+        # runs full REST position/order/ledger reconciliation before any action.
+        # Ordinary polling remains active even if the WS stream is absent.
+        candidates=[]
+        if not self.ready or self.s.get('recovery'):return candidates
+        if time.monotonic()<getattr(self.api,'blocked_until',0):return candidates
+        for sym,t in self.s['trade'].items():
+            if not t.get('risk_ready') or not t.get('open_notified') or t.get('stop_exit_pending') or t.get('timer_exit_pending'):continue
+            quote=feed.get(sym)
+            if not quote or t.get('cash') is None:continue
+            try:
+                q=dec(t.get('last_q'));cash=dec(t['cash'])
+                if q<=ZERO:continue
+                previous=max(dec(t.get('floor_goal')),dec(t.get('confirmed_floor')))
+                goal=self.activation_goal(t,q,cash,quote)
+                if goal>previous:
+                    candidates.append((0,sym));continue
+                if self.is_negative_timer(t) and previous<=ZERO:
+                    side=t['side'];touch=dec(quote['bid1Price' if side=='Buy' else 'ask1Price'])
+                    net=exit_net(q,side,cash,touch*(1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP),dec(t.get('taker','.00055')))
+                    old=t.get('negative_net')
+                    # An observed sign change can reset/start the negative
+                    # clock sooner, but errors or stale values never trigger exit.
+                    if old is not None and (net>=ZERO)!=(dec(old)>=ZERO):candidates.append((1,sym))
+                    elif self.timer_due(t):candidates.append((1,sym))
+            except (ValueError,TypeError,InvalidOperation,KeyError):continue
+        return [sym for _,sym in sorted(candidates)]
     def profit_protection(self,t,q,cash,quote,orders):
         # One persisted conditional order per cycle. Never cancel a working stop
         # just to replace it: amend it in place. A market fallback is permitted
@@ -841,11 +881,12 @@ class Engine:
         # original averaging logic remains enabled until a profit lock.
         goal=dec(t.get('floor_goal'))
         if t.get('strategy_version',7)>=8:
-            goal=max(goal,uncapped_lock(q,side,cash,taker,tick,bid,ask,last) if t.get('ladder_unbounded') else eligible_lock(q,side,cash,taker,tick,bid,ask,last,V10_LOCK_LEVELS if t.get('strategy_version',7)>=10 else LOCK_LEVELS))
+            goal=max(goal,self.activation_goal(t,q,cash,quote))
         # Never downgrade a positive stage already confirmed by a previous V8.
         goal=max(goal,dec(t.get('confirmed_floor')),ZERO)
         if goal>dec(t.get('floor_goal')):
-            t['floor_goal']=fmt(goal)
+            t['floor_goal']=fmt(goal);t['goal_observed_at']=time.time()
+            LOG.info('LADDER_OBSERVED %s floor=%s quote=%s quote_age_ms=%s source_age_ms=%s',sym,fmt(goal),quote.get('_source','REST'),quote.get('_quote_age_ms','n/a'),quote.get('_source_age_ms','n/a'))
             if self.is_negative_timer(t):self.clear_negative_clock(t)
             self.save()
         if t.get('timer_only') and goal<=ZERO:
@@ -869,7 +910,15 @@ class Engine:
                        or t.get('avg_state') in ('intent','submitted')):
                 try:self.cancel(t,t['avg_link']);t['avg_state']='protected';self.save()
                 except Exception:self.warn('protect-add:'+sym,f'{sym}: не подтверждена отмена усреднения при защитном выходе.')
-        if goal>ZERO or t.get('stop_exit_pending'):cancel_add()
+        if goal>ZERO or t.get('stop_exit_pending'):
+            cancel_add()
+            # A cancel or private lookup may consume the life of the public
+            # quote. Get a fresh public snapshot or authenticated REST before
+            # checking whether a new/amended trigger is still on the safe side.
+            if quote.get('_source')=='WS':
+                quote=getattr(self.api,'management_ticker',self.api.ticker)(sym)
+                bid,ask,last=map(dec,(quote.get('bid1Price'),quote.get('ask1Price'),quote.get('lastPrice')))
+                if not all(v.is_finite() for v in (bid,ask,last)) or not (0<bid<=ask and last>0):return True
         target=protection_price(q,side,cash,taker,tick,floor)
         hard_target=protection_price(q,side,cash,taker,tick,hard_floor)
         if target<=0:
@@ -933,6 +982,7 @@ class Engine:
                     # V8 used zero as the initial placeholder, not a real stop.
                     if migrating or not t.get('v9_stop_confirmed') or floor>previous:
                         t['v9_stop_confirmed']=True;t['confirmed_floor']=fmt(floor);self.save()
+                        LOG.info('LADDER_CONFIRMED %s floor=%s since_observed_ms=%s since_request_ms=%s',sym,fmt(floor),int(1000*(time.time()-t['goal_observed_at'])) if t.get('goal_observed_at') else 'n/a',int(1000*(time.time()-t['protection_request_at'])) if t.get('protection_request_at') else 'n/a')
                         self.push(f'🛡 DEMO | {sym}: стоп {floor:+.2f} USDT подтверждён биржей. Триггер {fmt(old)}. Исполнение по рынку, сумма не гарантирована.')
                     if migrating:
                         t.pop('loss_migration_pending',None)
@@ -957,7 +1007,7 @@ class Engine:
                     self.warn('protect-touch:'+sym,f'{sym}: рынок уже близко к защитному триггеру; действующий стоп оставлен без отмены.',30,silent=True)
                     return False
                 if time.time()-t.get('stop_amend_at',0)<2:return False
-                t['stop_amend_at']=time.time();self.save()
+                t['stop_amend_at']=time.time();t['protection_request_at']=time.time();self.save()
                 try:self.api.amend_stop(sym,active,fmt(q),fmt(target))
                 except Exception:self.warn('protect-amend:'+sym,f'{sym}: перенос защиты не подтверждён, прежний стоп не отменён.',30)
                 return False
@@ -984,7 +1034,7 @@ class Engine:
         t.setdefault('stop_links',[]).append(link);t['links'].append(link)
         t['stop_link']=link;t['stop_state']='market' if market else 'intent'
         t['stop_intent_at']=time.time();t['stop_exit_pending']=market
-        self.save()
+        t['protection_request_at']=time.time();self.save()
         try:
             res=self.api.market_exit(sym,opposite,fmt(q),link) if market else self.api.protective_stop(sym,opposite,fmt(q),link,fmt(target))
             if res.get('orderId'):t.setdefault('order_ids',{})[res['orderId']]=link
@@ -1137,7 +1187,7 @@ class Engine:
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             dur=self.duration_text(result['duration'])
             v=t.get('strategy_version',7)
-            display_v='11.0' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
+            display_v='11.1' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
             if result['time_exit']:
                 self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {'2 мин непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
             elif hard_stop:
@@ -1168,12 +1218,14 @@ class Engine:
         if not t['open_notified']:
             if not t['fee_verified']:self.warn('fee:'+sym,f'{sym}: тариф maker не подтверждён API DEMO, расчёт по 0,02%; фактические комиссии будут в статистике.',silent=True)
             t['open_notified']=True;t['entry_state']='filled'
+            stamps=[int(x['execTime']) for x in entry_fills if x.get('execTime')]
+            LOG.info('ENTRY_CONFIRMED %s from_signal_ms=%s fill_to_observed_ms=%s',sym,int(1000*(time.time()-t.get('signal_epoch',time.time()))),int(time.time()*1000)-min(stamps) if stamps else 'n/a')
             if t.get('is_retry'):self.s['retry_counts']['filled']+=1
             self.save()
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             mark='🟢' if t['side']=='Buy' else '🔴'
             v=t.get('strategy_version',7)
-            display_v='11.0' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
+            display_v='11.1' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
             timer_label=' · Time Stop 2 мин минуса' if self.is_negative_timer(t) else ' · Time Stop 8 ч' if t.get('timer_only') else ''
             self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
@@ -1185,7 +1237,7 @@ class Engine:
             if (not self.is_negative_timer(t) or t.get('timer_exit_links')) and self.timer_due(t):
                 self.timer_exit(t,q);return
         cycle_target=V10_FINAL_TARGET if t.get('strategy_version',7)>=10 else (FINAL_TARGET if t.get('strategy_version',7)>=8 else TARGET)
-        quote=self.api.ticker(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
+        quote=getattr(self.api,'management_ticker',self.api.ticker)(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if self.is_negative_timer(t):
             self.observe_negative(t,q,cash,quote)
             if self.timer_due(t):
@@ -1238,7 +1290,7 @@ class Engine:
             t['theoretical']=fmt(exit_price(q,t['side'],cash,t['maker'],t['tick'],cycle_target))
             self.place_tp(t,q,target)
         self.save()
-    def tick(self):
+    def tick(self,priority=()):
         serial=self.fault_serial
         try:ok=self.refresh()
         except Exception as e:
@@ -1251,7 +1303,10 @@ class Engine:
         try:self.sync_funding()
         except Exception as e:self.warn('funding',f'Funding временно недоступен: {e}; расчёт тейка предварительный.',60)
         bysym={p['symbol']:p for p in self.last_positions if int(p.get('positionIdx',0))==0}
-        for sym,t in list(self.s['trade'].items()):
+        preference={sym:i for i,sym in enumerate(priority)}
+        cycles=list(self.s['trade'].items())
+        if preference:cycles.sort(key=lambda st:preference.get(st[0],len(preference)))
+        for sym,t in cycles:
             orders=[o for o in self.last_orders if o.get('symbol')==sym and self.owned_order(o)]
             t['risk_ready']=False
             observed=t.get('negative_last_seen')
@@ -1288,6 +1343,8 @@ class Engine:
         status='разрешены' if self.s['enabled'] and self.ready and self.live_ok and not self.s.get('v9_migration_pending') else 'остановлены'
         unprotected=[t['symbol'] for t in self.s['trade'].values() if not t.get('risk_ready')]
         lines=[f'Входы: {status} · связь: {"есть" if self.live_ok else "нет"}']
+        feed=getattr(self.api,'quote_feed',None)
+        if feed is not None:lines.append('Котировки: '+feed.status())
         if self.s.get('v9_migration_pending'):lines.append('Сверка сохранённых позиций: ожидается подтверждение.')
         if unprotected:lines.append('Стоп/сверка не подтверждены: '+', '.join(unprotected))
         if self.s.get('recovery'):
@@ -1365,7 +1422,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            return f'▶️ DEMO/Cross V11.0: новые входы разрешены. ×5 · 7 общих слотов (двойных до 2) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥750 тыс. USDT · фильтр спреда выключен · Time Stop 2 мин непрерывного минуса (новые); старые стопы сохранены · лестница без потолка (новые сделки) · один подтверждённый повтор.'
+            return f'▶️ DEMO/Cross V11.1: новые входы разрешены. ×5 · 7 общих слотов (двойных до 2) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥750 тыс. USDT · фильтр спреда выключен · Time Stop 2 мин непрерывного минуса (новые); старые стопы сохранены · лестница без потолка (новые сделки), запас +0,05 · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.s['recovery']=None;self.last_error=''
             self.recovery_good=0;self.s['retry_pending'].clear();self.save()
@@ -1415,7 +1472,7 @@ class Engine:
             timers=[x for x in cl if x.get('timer_only') and x.get('timer_mode')!='negative_continuous']
             v11=[x for x in cl if x.get('timer_mode')=='negative_continuous']
             by_signal+=f'\nV10.9 (Time Stop, закрыто): {len(timers)} · PnL {sum((dec(x["pnl"]) for x in timers),ZERO):+.4f} USDT · по таймеру {sum(bool(x.get("time_exit")) for x in timers)}'
-            by_signal+=f'\nV11.0 (2 мин минуса, закрыто): {len(v11)} · PnL {sum((dec(x["pnl"]) for x in v11),ZERO):+.4f} USDT · по таймеру {sum(bool(x.get("time_exit")) for x in v11)}'
+            by_signal+=f'\nV11 (2 мин минуса, закрыто): {len(v11)} · PnL {sum((dec(x["pnl"]) for x in v11),ZERO):+.4f} USDT · по таймеру {sum(bool(x.get("time_exit")) for x in v11)}'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             if self.session_unreconciled():note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.session_unreconciled())} (не включены в итог)."
             if self.s.get('stats_session'):
@@ -1435,4 +1492,4 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO V11.0 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 2) · $100 + $100\nTime Stop 2 мин непрерывного минуса (новые); старые стопы сохранены · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥750 тыс. USDT/24ч · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V11.1 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 2) · $100 + $100\nTime Stop 2 мин непрерывного минуса (новые); старые стопы сохранены · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥750 тыс. USDT/24ч · спред без фильтра\nУправление кнопками ниже."

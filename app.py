@@ -2,6 +2,7 @@
 import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,urllib.parse,html
 from pathlib import Path
 from bybit import Bybit
+from market_ws import QuoteFeed
 from engine import Engine, StatusNotice, MINSK
 from dataclasses import dataclass
 from pnl_chart import summarize, render, caption
@@ -184,9 +185,10 @@ def reader_thread(c,q):
     except Exception as e:LOG.error('Reader ended: %s',type(e).__name__);q.put(('live',False))
 
 def run():
-    c=Config();store=Store(c.directory,c.BYBIT_API_KEY);api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET)
+    c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed)
     incoming=queue.Queue();outgoing=queue.Queue()
     tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age)
+    feed.set_symbols(engine.s['trade']);feed.start()
     for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
         threading.Thread(target=f,args=args,daemon=True).start()
     # A running persisted state must pass reconciliation after restart
@@ -196,17 +198,25 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V11.0 Cross (Time Stop 2 мин непрерывного минуса, активная сверка, график): ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V11.1 Cross (Time Stop 2 мин непрерывного минуса, активная сверка, график): ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
-    next_tick=0
+    next_tick=0;fast_after=0
     try:
         while not stop.is_set():
-            try:evt=incoming.get(timeout=.15)
+            try:evt=incoming.get(timeout=.10)
             except queue.Empty:evt=None
             try:
                 if evt:
-                    if evt[0]=='message':engine.handle_message(*evt[1:4],warm=evt[4])
+                    if evt[0]=='message':
+                        before=set(engine.s['trade'])
+                        engine.handle_message(*evt[1:4],warm=evt[4])
+                        if set(engine.s['trade'])-before:
+                            feed.set_symbols(engine.s['trade'])
+                            # A new reservation gets prompt account proof,
+                            # rather than waiting out the previous idle interval.
+                            next_tick=min(next_tick,time.monotonic())
+                            fast_after=min(fast_after,time.monotonic())
                     elif evt[0]=='live':
                         old=engine.live_ok
                         engine.set_live(evt[1])
@@ -217,17 +227,24 @@ def run():
                         outgoing.put(command_reply(engine,evt[1]))
                     elif evt[0]=='notice_ack':
                         engine.ack_notice(evt[1])
-                if time.monotonic()>=next_tick:
+                now=time.monotonic()
+                # Throttle extra sweeps globally: no loop per WS packet and
+                # no burst of REST requests when several symbols move.
+                priority=engine.fast_priority(feed) if now>=fast_after and store.data['trade'] else []
+                if now>=next_tick or priority:
                     if engine.ready or store.data['trade'] or store.data.get('recovery'):
-                        engine.tick()
-                    next_tick=time.monotonic()+1.0
+                        start=time.monotonic()
+                        engine.tick(priority=priority)
+                        if priority:LOG.info('MARKET_WS_WAKE symbols=%s reconcile_ms=%s',','.join(priority),int((time.monotonic()-start)*1000))
+                    feed.set_symbols(engine.s['trade'])
+                    end=time.monotonic();next_tick=end+1.0;fast_after=end+.50
             except Exception as e:
                 # Preserve all exchange orders and reservations; the
                 # recovery state machine is the only automatic re-enable.
                 engine.stop('Ошибка API/сверки: '+str(e),engine.transient(e))
-                next_tick=time.monotonic()+2
+                next_tick=time.monotonic()+2;fast_after=next_tick
     finally:
-        engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
+        feed.close();engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
 
 if __name__=='__main__':
     signal.signal(signal.SIGTERM,lambda *_:stop.set())

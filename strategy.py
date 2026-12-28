@@ -24,7 +24,8 @@ LOSS_BUDGET=D('-40')
 LOCK_LEVELS=(D('.30'),D('.50')) # retained for V8/V9 cycles
 NEW_UNCAPPED=True # only new V10.5 reservations
 V10_LOCK_LEVELS=LOCK_LEVELS+(D('.80'),D('1.00'))+tuple(D(i)/2 for i in range(3,20))
-ACTIVATION_GAP=D('.10')
+ACTIVATION_GAP=D('.05') # V11.1
+LEGACY_ACTIVATION_GAP=D('.10')
 STOP_SLIP=D('.0005')
 STOP_CUSHION=D('.02')
 AVERAGE_MOVE=D('0.02')
@@ -131,7 +132,7 @@ def protection_price(qty,side,cash,taker,tick,floor):
     if side=='Buy':return ceil_step((g-c)/(q*(1-f)*(1-STOP_SLIP)),k)
     return floor_step((c-g)/(q*(1+f)*(1+STOP_SLIP)),k)
 
-def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS):
+def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS,activation_gap=ACTIVATION_GAP):
     # Activation uses the immediately executable side, not theoretical mid/mark.
     # A stop must also sit strictly behind last traded price and have $0.02
     # extra room beyond the modeled fill at the stop.
@@ -143,10 +144,10 @@ def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS):
     for floor in reversed(levels):
         trigger=protection_price(q,side,c,f,k,floor)
         valid=(trigger+k<=l and trigger+k<=b) if side=='Buy' else (trigger-k>=l and trigger-k>=a)
-        if trigger>0 and valid and net>=floor+ACTIVATION_GAP and est>=floor+STOP_CUSHION:return floor
+        if trigger>0 and valid and net>=floor+dec(activation_gap) and est>=floor+STOP_CUSHION:return floor
     return ZERO
 
-def uncapped_lock(qty,side,cash,taker,tick,bid,ask,last):
+def uncapped_lock(qty,side,cash,taker,tick,bid,ask,last,activation_gap=ACTIVATION_GAP):
     """Largest feasible discrete positive floor, without a finite ladder.
     Use executable quote, fees, slippage cushion and exchange tick constraints.
     The continuous upper bound avoids scanning thousands of half-dollar levels.
@@ -157,15 +158,15 @@ def uncapped_lock(qty,side,cash,taker,tick,bid,ask,last):
     slip=1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP
     boundary=floor_step(min(b,l)-k,k) if side=='Buy' else ceil_step(max(a,l)+k,k)
     if boundary<=0:return ZERO
-    cap=min(exit_net(q,side,c,touch,f)-ACTIVATION_GAP,
+    cap=min(exit_net(q,side,c,touch,f)-dec(activation_gap),
             exit_net(q,side,c,touch*slip,f)-STOP_CUSHION,
             exit_net(q,side,c,boundary*slip,f))
     if cap>=D('1'):
         candidate=floor_step(cap,D('.50'))
-        if eligible_lock(q,side,c,f,k,b,a,l,(candidate,))==candidate:return candidate
+        if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),activation_gap)==candidate:return candidate
         # At exact decimal/rounding boundaries the adjacent lower step is safe
         # only if independently verified. Never invent a protection level.
         if candidate>D('1'):
             candidate-=D('.50')
-            if eligible_lock(q,side,c,f,k,b,a,l,(candidate,))==candidate:return candidate
-    return eligible_lock(q,side,c,f,k,b,a,l,(D('.30'),D('.50'),D('.80'),D('1.00')))
+            if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),activation_gap)==candidate:return candidate
+    return eligible_lock(q,side,c,f,k,b,a,l,(D('.30'),D('.50'),D('.80'),D('1.00')),activation_gap)
