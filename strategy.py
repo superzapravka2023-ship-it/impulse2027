@@ -14,6 +14,8 @@ V115_LOSS_FLOOR=D('-2.40')
 V116_LOSS_FLOOR=D('-1.00')
 V117_LOSS_FLOOR=D('-1.20')
 V118_LOSS_FLOOR=D('-6.00')
+V119_LOSS_FLOOR=D('-1.30')
+V120_LOSS_FLOOR=D('-2.50')
 V117_DUPLICATE_SECONDS=3
 V117_CIRCLES=(1,2,3)
 HYBRID_GAP=D('.10')
@@ -54,6 +56,12 @@ def dec(v):
 def cycle_loss_floor(trade):
     # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
+    if trade.get("fixed_v120") is True:
+        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119")) or floor!=V120_LOSS_FLOOR:raise ValueError("Некорректный стоп V12.0")
+        return floor
+    if trade.get("fixed_v119") is True:
+        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118")) or floor!=V119_LOSS_FLOOR:raise ValueError("Некорректный стоп V11.9")
+        return floor
     if trade.get("fixed_v118") is True:
         if trade.get("fixed_v115") is not True or trade.get("fixed_v116") or trade.get("fixed_v117") or floor!=V118_LOSS_FLOOR:raise ValueError("Некорректный стоп V11.8")
         return floor

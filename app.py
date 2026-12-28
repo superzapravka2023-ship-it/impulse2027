@@ -188,7 +188,7 @@ def reader_thread(c,q):
 def run():
     c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed)
     incoming=queue.Queue();outgoing=queue.Queue()
-    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=118);observer=FastLadder(feed);clock=SweepClock()
+    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=120);observer=FastLadder(feed);clock=SweepClock()
     feed.set_symbols(engine.s['trade']);feed.start();observer.start()
     for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
         threading.Thread(target=f,args=args,daemon=True).start()
@@ -199,7 +199,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V11.8 Cross ($200 без добора, Market Reduce Only −6,00 без Time Stop, 1–3 кружка, повтор ≤3 сек пропускается, оборот ≥750 тысяч, WS-фильтр входа выключен; наблюдение 100 мс): ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V12.0 Cross ($200 без добора, Market Reduce Only −2,50 без Time Stop, 1–3 кружка, повтор ≤3 сек пропускается, оборот ≥750 тысяч, WS-фильтр входа выключен; наблюдение 100 мс): ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
     try:

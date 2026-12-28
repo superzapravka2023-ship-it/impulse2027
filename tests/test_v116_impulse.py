@@ -130,6 +130,6 @@ class Engine116(unittest.TestCase):
         for bad in [{'fixed_v116':True,'loss_floor':'-1'},{'fixed_v116':True,'fixed_v115':True,'loss_floor':'-2.40'}]:
             with self.assertRaises(ValueError):cycle_loss_floor(bad)
     def test_deployment_entrypoint(self):
-        self.assertIn('hybrid_revision=118)',Path('app.py').read_text());self.assertNotIn('impulse.start()',Path('app.py').read_text());self.assertIn('impulse_feed.py',Path('Dockerfile').read_text());self.assertIn('https://api-demo.bybit.com',Path('bybit.py').read_text())
+        self.assertIn('hybrid_revision=120)',Path('app.py').read_text());self.assertNotIn('impulse.start()',Path('app.py').read_text());self.assertIn('impulse_feed.py',Path('Dockerfile').read_text());self.assertIn('https://api-demo.bybit.com',Path('bybit.py').read_text())
 
 if __name__=='__main__':unittest.main()
