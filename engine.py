@@ -20,16 +20,19 @@ class StatusNotice(str):
 RECOVERY_INTERVAL=10
 TIME_STOP_SECONDS=8*3600 # legacy V10.9
 NEGATIVE_STOP_SECONDS=120 # V11/V11.1
-HYBRID_TIMER_SECONDS=55
+HYBRID_TIMER_SECONDS=55 # persisted V11.2 cohort
+V113_TIMER_SECONDS=120 # new V11.3 cohort
 HYBRID_MAX_SAMPLE_GAP=15 # unobserved gaps break continuity
 MAX_NEGATIVE_SAMPLE_GAP=30
 class Engine:
-    def __init__(self,api,store,notify,max_age=12,new_time_stop=True,negative_timer=True,hybrid=True):
+    def __init__(self,api,store,notify,max_age=12,new_time_stop=True,negative_timer=True,hybrid=True,hybrid_revision=114):
         self.api=api;self.store=store;self.s=store.data;self.notify=notify
         self.max_age=max_age;self.ready=False;self.last_error='';self.live_ok=False
         self.new_time_stop=new_time_stop
         self.negative_timer=negative_timer
         self.hybrid=hybrid
+        if hybrid_revision not in (112,113,114):raise ValueError("Unknown hybrid revision")
+        self.hybrid_revision=hybrid_revision
         # A restart cannot prove uninterrupted negative PnL while offline.
         for t in self.s['trade'].values():
             if self.is_negative_timer(t):self.clear_negative_clock(t)
@@ -171,7 +174,7 @@ class Engine:
             pos=positions[sym];q=dec(pos.get('size'))
             if (q<=0 or pos.get('side')!=t['side'] or int(pos.get('positionIdx',0))!=0
                 or pos.get('leverage') not in ('5','5.0',5) or not t.get('open_notified')
-                or not t.get('risk_ready') or t.get('stop_exit_pending') or t.get('timer_exit_pending') or t.get('entry_state')!='filled'):
+                or not t.get('risk_ready') or t.get('stop_exit_pending') or t.get('timer_exit_pending') or (self.is_v114(t) and t.get('avg_cancel_pending')) or t.get('entry_state')!='filled'):
                 return False
             # Independent fresh execution/funding data, not just cached booleans.
             serial=self.fault_serial
@@ -192,12 +195,15 @@ class Engine:
                     if not self.s['enabled']:return False
                     if orders[link].get('side')!=t['side'] or str(orders[link].get('reduceOnly')).lower()!='false':return False
                     continue
-                order=self.api.order(sym,link)
-                if not order or order.get('symbol')!=sym or order.get('orderLinkId')!=link or order.get('orderStatus') not in TERMINAL:return False
+                if self.is_v114(t):
+                    if not self.average_settled(t,list(orders.values())):return False
+                else:
+                    order=self.api.order(sym,link)
+                    if not order or order.get('symbol')!=sym or order.get('orderLinkId')!=link or order.get('orderStatus') not in TERMINAL:return False
             link=t.get('stop_link');o=orders.get(link)
             if self.is_hybrid(t):
                 if t.get('timer_exit_pending') or self.timer_due(t) or not t.get('v9_stop_confirmed'):return False
-                if t.get('avg_link') or t.get('tp_links'):return False
+                if (t.get('avg_link') and not self.is_v114(t)) or t.get('tp_links'):return False
                 if not self.timer_protected(t) and not self.negative_observed(t):return False
                 floor=max(HYBRID_LOSS_FLOOR,dec(t.get('confirmed_floor')))
             elif t.get('timer_only'):
@@ -387,9 +393,9 @@ class Engine:
             self.skip('Сверка аккаунта не пройдена',sig);return
         if len(self.last_positions)>=MAX_POSITIONS:
             self.skip('Заняты все 7 слотов',sig);return
-        # A new V11.2 exposure is not considered protected merely because
+        # A hybrid exposure is not considered protected merely because
         # the bot sent a request; require a fresh full-size conditional on
-        # every already visible V11.2 position before adding more exposure.
+        # every already visible hybrid position before adding more exposure.
         for position in self.last_positions:
             previous=self.s['trade'].get(position.get('symbol'),{})
             if not self.is_hybrid(previous):continue
@@ -402,11 +408,11 @@ class Engine:
                 trigger=dec(stop.get('triggerPrice')) if stop else ZERO
                 adequate=dec(previous.get('last_q'))==q and trigger>ZERO and price>ZERO and (trigger>=price if actual_side=='Buy' else trigger<=price)
             except (ValueError,TypeError,KeyError,InvalidOperation):adequate=False
-            if not (adequate and previous.get('risk_ready') and previous.get('v9_stop_confirmed') and stop
+            if not (adequate and previous.get('risk_ready') and previous.get('v9_stop_confirmed') and not previous.get('timer_exit_pending') and not previous.get('stop_exit_pending') and not previous.get('avg_cancel_pending') and stop
                     and stop.get('orderStatus')=='Untriggered' and stop.get('side')!=position.get('side')
                     and str(stop.get('reduceOnly')).lower()=='true' and str(stop.get('closeOnTrigger')).lower()=='true'
                     and dec(stop.get('leavesQty') or stop.get('qty'))==dec(position.get('size'))):
-                self.skip('Ожидание подтверждения аварийной защиты/закрытия V11.2',sig);return
+                self.skip('Ожидание подтверждения биржевой защиты/закрытия',sig);return
         if not self.s['enabled'] or not self.live_ok:
             self.skip('Пауза/нет связи',sig);return
         if retry is not None:
@@ -451,7 +457,7 @@ class Engine:
         t=dict(symbol=sig.symbol,side=sig.side,circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
              entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
              minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
-             maxlimit=str(qdata.get('maxOrderQty','0')),maker=str(maker),fee_verified=verified,
+             maxlimit=str(qdata.get('maxOrderQty','0')),maxmarket=str(qdata.get('maxMktOrderQty','0')),maker=str(maker),fee_verified=verified,
              executions={},funding={},exec_until=0,avg_link=None,avg_state='none',avg_notified=False,
              tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
              target=None,manual_warning=False,strategy_version=10,risk_version=10,ladder_unbounded=NEW_UNCAPPED,loss_floor=fmt(NEW_LOSS_FLOOR),risk_ready=False,signal_epoch=sig.epoch,is_retry=retry is not None,taker=str(max(taker,D('.00055'))),
@@ -461,8 +467,9 @@ class Engine:
             if self.negative_timer:
                 t['timer_mode']='negative_continuous';t['timer_seconds']=NEGATIVE_STOP_SECONDS
             if new_hybrid:
-                t.update(hybrid_v112=True,timer_seconds=HYBRID_TIMER_SECONDS,
-                         loss_floor=fmt(HYBRID_LOSS_FLOOR),avg_state='disabled',ladder_unbounded=True,
+                t.update(hybrid_v112=True,hybrid_v113=self.hybrid_revision>=113,hybrid_v114=self.hybrid_revision==114,
+                         timer_seconds=V113_TIMER_SECONDS if self.hybrid_revision>=113 else HYBRID_TIMER_SECONDS,
+                         loss_floor=fmt(HYBRID_LOSS_FLOOR),avg_state='none' if self.hybrid_revision==114 else 'disabled',ladder_unbounded=True,
                          timer_market_link=None,timer_market_attempts=0)
         if retry is not None:
             t['retry_of']=retry['message_id'];self.s['retry_counts']['attempts']+=1
@@ -685,33 +692,154 @@ class Engine:
         except Exception:
             # On uncertain result, don't create a second order until known terminal.
             self.warn('tp:'+t['symbol'],f"{t['symbol']}: тейк не подтверждён, выполняется сверка.")
+    def average_settled(self,t,orders,cancel=False):
+        """Proof that the single V11.4 increasing intent cannot fill again.
+        A cancellation acknowledgement is never terminal proof. No resend.
+        """
+        if not self.is_v114(t) or not t.get('avg_link'):return True
+        sym=t['symbol'];lid=t['avg_link']
+        live=next((o for o in orders if o.get('orderLinkId')==lid),None)
+        if live:
+            if live.get('symbol')!=sym or live.get('side')!=t['side'] or str(live.get('reduceOnly')).lower()!='false':
+                self.trade_stop(t,f'{sym}: неверные параметры собственного добора.',False);return False
+            if live.get('qty') not in (None,'') and dec(live['qty'])!=dec(t.get('avg_requested_qty')):
+                self.trade_stop(t,f'{sym}: объём добора не соответствует намерению.',False);return False
+            if not cancel and not t.get('avg_cancel_pending') and t.get('avg_state')!='live':
+                t['avg_state']='live';self.save()
+            if cancel:
+                t['avg_cancel_pending']=True
+                if time.time()-t.get('avg_cancel_at',0)>=2:
+                    t['avg_cancel_at']=time.time();self.save()
+                    try:self.cancel(t,lid)
+                    except Exception:self.warn('avg-cancel:'+sym,f'{sym}: отмена добора ожидает подтверждения.')
+                self.save()
+            return False
+        # Cached terminal proof is immutable; re-check open-order absence on
+        # every call. A late fill is still compared with the current ledger.
+        if t.get('avg_terminal'):
+            t.pop('avg_cancel_pending',None)
+            return dec(t.get('avg_seen_qty'))==dec(t.get('avg_terminal_qty'))
+        row=self.timer_order(t,lid)
+        if row and (row.get('symbol')!=sym or row.get('orderLinkId')!=lid or row.get('side') not in (None,'',t['side']) or (row.get('reduceOnly') not in (None,'') and str(row.get('reduceOnly')).lower()!='false')):
+            self.trade_stop(t,f'{sym}: конфликт ID добора.',False);return False
+        if row and row.get('orderStatus') in TERMINAL and row.get('cumExecQty') not in ('',None):
+            filled=dec(row['cumExecQty'])
+            if filled<ZERO or filled>dec(t.get('avg_requested_qty')):
+                self.trade_stop(t,f'{sym}: неверный конечный объём добора.',False);return False
+            t.setdefault('order_snapshots',{})[lid]=row
+            t['avg_terminal']=True;t['avg_terminal_qty']=fmt(filled);t['avg_state']='filled' if filled>ZERO else 'terminal'
+            t.pop('avg_cancel_pending',None);self.save()
+            return dec(t.get('avg_seen_qty'))==filled
+        # Only an explicit definitive create rejection with no accepted ID,
+        # no order and no fill may be retired; a transport timeout never is.
+        if not row and t.get('avg_definitive_reject') and lid not in t.get('order_ids',{}).values() and dec(t.get('avg_seen_qty'))==ZERO:
+            t['avg_terminal']=True;t['avg_terminal_qty']='0';t['avg_state']='rejected'
+            t.pop('avg_cancel_pending',None);self.save();return True
+        if cancel:
+            t['avg_cancel_pending']=True;self.save()
+            if row and row.get('orderStatus') not in TERMINAL and time.time()-t.get('avg_cancel_at',0)>=2:
+                t['avg_cancel_at']=time.time();self.save()
+                try:self.cancel(t,lid)
+                except Exception:self.warn('avg-cancel:'+sym,f'{sym}: отмена добора ожидает подтверждения.')
+        if time.time()-t.get('avg_intent_at',time.time())>12 and not row:
+            self.trade_stop(t,f'{sym}: статус добора неизвестен; сверка по ID.',True)
+        return False
+
     def place_average(self,t,bid,ask):
-        if self.is_hybrid(t) or t['avg_state']!='none' or not t['initial']:return
-        p=average_price(t['initial'],t['side'],t['tick'])
-        if p<=0 or (t['side']=='Buy' and p>=ask) or (t['side']=='Sell' and p<=bid):
+        new=self.is_v114(t)
+        if (self.is_hybrid(t) and not new) or t['avg_state']!='none' or not t['initial'] or t.get('avg_link'):return
+        sym=t['symbol'];side=t['side']
+        p=average_price(t['initial'],side,t['tick'],V114_ADD_MOVE if new else AVERAGE_MOVE)
+        if p<=0 or (side=='Buy' and p>=ask) or (side=='Sell' and p<=bid):
             t['avg_state']='skipped';self.save();return
-        try:q=qty_for(NOTIONAL,p,t['qty_step'],t['minqty'],t['minnotional'],t['maxlimit'])
+        try:q=qty_for(V114_ADD_NOTIONAL if new else NOTIONAL,p,t['qty_step'],t['minqty'],t['minnotional'],t['maxlimit'])
         except ValueError:
             t['avg_state']='skipped';self.save();return
+        if new:
+            # Re-read full-size emergency insurance, exact initial entry and
+            # actual available position before introducing another live intent.
+            if not self.s['enabled'] or not self.live_ok or t.get('stop_exit_pending') or t.get('timer_exit_pending') or self.timer_due(t):return
+            entry=self.timer_order(t,t['entry'])
+            if not entry or entry.get('orderStatus') not in TERMINAL:return
+            if not self.refresh():return
+            pos=next((r for r in self.last_positions if r.get('symbol')==sym),None)
+            orders=[r for r in self.last_orders if r.get('symbol')==sym]
+            lid=t.get('stop_link');stop=next((r for r in orders if r.get('orderLinkId')==lid),None)
+            if not pos or pos.get('side')!=side or dec(pos.get('size'))!=dec(t.get('last_q')) or len(orders)!=1 or not stop:return
+            q0=dec(pos['size']);trigger=dec(stop.get('triggerPrice'))
+            if dec(t.get('maxmarket'))<=ZERO or q0+q>dec(t.get('maxmarket')):
+                t['avg_state']='skipped';self.save();self.push(f'{sym}: полный объём после добора превышает или не позволяет подтвердить лимит Market; добор пропущен.');return
+            need=protection_price(q0,side,dec(t['cash']),dec(t['taker']),dec(t['tick']),HYBRID_LOSS_FLOOR)
+            if (not t.get('v9_stop_confirmed') or stop.get('orderStatus')!='Untriggered'
+                or stop.get('side')==side or str(stop.get('reduceOnly')).lower()!='true' or str(stop.get('closeOnTrigger')).lower()!='true'
+                or dec(stop.get('leavesQty') or stop.get('qty'))!=q0 or trigger<=ZERO
+                or (trigger<need if side=='Buy' else trigger>need)):return
+            # Optional available balance is supplied on some DEMO accounts;
+            # the exchange independently enforces margin if absent.
+            w=self.api.wallet();available=w.get('available')
+            if available not in ('',None) and dec(available)<V114_ADD_NOTIONAL/D(5)+D('.50'):
+                t['avg_state']='skipped';self.save();self.push(f'{sym}: недостаточно свободной маржи для одного добора.');return
+            if self.timer_due(t):return
+            # Reconfirm quote; never chase a crossed limit with a market buy.
+            quote=self.api.ticker(sym);b=dec(quote.get('bid1Price'));a=dec(quote.get('ask1Price'))
+            if not (0<b<=a) or (side=='Buy' and p>=a) or (side=='Sell' and p<=b):
+                t['avg_state']='skipped';self.save();return
+            if not self.refresh():return
+            exact=next((r for r in self.last_positions if r.get('symbol')==sym),None)
+            current=[r for r in self.last_orders if r.get('symbol')==sym]
+            if not exact or exact.get('side')!=side or dec(exact.get('size'))!=q0 or len(current)!=1:return
+            proof=current[0]
+            if (proof.get('orderLinkId')!=lid or proof.get('orderStatus')!='Untriggered'
+                or proof.get('side')==side or str(proof.get('reduceOnly')).lower()!='true' or str(proof.get('closeOnTrigger')).lower()!='true'
+                or dec(proof.get('leavesQty') or proof.get('qty'))!=q0 or dec(proof.get('triggerPrice'))!=trigger):return
+            if self.timer_due(t) or not self.s['enabled'] or not self.live_ok:return
         link=t['base']+'a'
-        t['avg_link']=link;t['links'].append(link);t['avg_state']='intent';self.save()
+        t['avg_link']=link;t['links'].append(link);t['avg_state']='intent'
+        if new:t.update(avg_requested_qty=fmt(q),avg_requested_price=fmt(p),avg_intent_at=time.time(),avg_seen_qty='0')
+        self.save()
         try:
-            response=self.api.create(t['symbol'],t['side'],fmt(q),link,fmt(p),False)
+            response=self.api.create(sym,side,fmt(q),link,fmt(p),False)
             if response.get('orderId'):t.setdefault('order_ids',{})[response['orderId']]=link
             t['avg_state']='submitted';self.save()
-        except Exception:
-            # Never re-submit an average; a timed-out acceptance could already exist.
-            self.warn('avg:'+t['symbol'],f"{t['symbol']}: усреднение не подтверждено; повторный ордер запрещён.")
+        except ApiError as e:
+            if new and e.code in (10001,110003,110007,110012,110094):
+                t['avg_definitive_reject']=e.code;self.save()
+                self.push(f'{sym}: единственный добор отклонён биржей. Без повторной подачи.')
+            elif new:self.trade_stop(t,f'{sym}: статус добора не подтверждён ({e.code}); сверка по ID.',True)
+            else:self.warn('avg:'+sym,f'{sym}: усреднение не подтверждено; повторный ордер запрещён.')
+        except Exception as e:
+            if new:self.trade_stop(t,f'{sym}: статус добора не подтверждён; сверка по ID. {type(e).__name__}',self.transient(e))
+            else:self.warn('avg:'+sym,f'{sym}: усреднение не подтверждено; повторный ордер запрещён.')
     @staticmethod
     def is_hybrid(t):
         return bool(t.get('hybrid_v112') and t.get('timer_only') and t.get('timer_mode')=='negative_continuous')
     @staticmethod
+    def is_v113(t):
+        # V11.2 is the shared hybrid order protocol; V11.3 adds a cycle
+        # policy marker. Existing V11.2 positions retain their exact policy.
+        return Engine.is_hybrid(t) and t.get('hybrid_v113') is True
+    @staticmethod
+    def is_v114(t):
+        return Engine.is_v113(t) and t.get('hybrid_v114') is True
+    @staticmethod
     def negative_seconds(t):
+        if Engine.is_v113(t):return V113_TIMER_SECONDS
         return HYBRID_TIMER_SECONDS if Engine.is_hybrid(t) else NEGATIVE_STOP_SECONDS
     @staticmethod
+    def display_version(t):
+        if Engine.is_v114(t):return '11.4'
+        if Engine.is_v113(t):return '11.3'
+        if Engine.is_hybrid(t):return '11.2'
+        return ('11.1' if Engine.is_negative_timer(t) else '10.9' if t.get('timer_only')
+                else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR
+                else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR
+                else str(t.get('strategy_version',7)))
+    @staticmethod
     def timer_protected(t):
-        # V11.2 stops its deadline only after real, confirmed positive protection.
+        # Hybrid cycles stop their deadline only after real, confirmed positive protection.
         # An unconfirmed desired amendment cannot turn off the safety timer.
+        if Engine.is_v114(t):
+            return bool(t.get('v9_stop_confirmed') and dec(t.get('confirmed_floor'))>ZERO and dec(t.get('protected_floor'))>=dec(t.get('confirmed_floor')) and dec(t.get('protected_qty'))==dec(t.get('last_q')) and dec(t.get('last_q'))>ZERO)
         return dec(t.get('confirmed_floor'))>ZERO or (not Engine.is_hybrid(t) and dec(t.get('floor_goal'))>ZERO)
     @staticmethod
     def is_negative_timer(t):
@@ -722,7 +850,7 @@ class Engine:
             t.pop(key,None)
         # A market submission, even if uncertain/partial, must finish reconciliation.
         # Only a pre-submission decision is reversible.
-        if t.get('timer_exit_pending') and not t.get('timer_exit_links'):
+        if t.get('timer_exit_pending') and not t.get('timer_exit_links') and not t.get('hybrid_force_exit'):
             t.pop('timer_exit_pending',None)
             if not Engine.is_hybrid(t):t.pop('stop_exit_pending',None)
             t.pop('timer_requested_at',None)
@@ -805,7 +933,7 @@ class Engine:
         t['risk_ready']=False
         if not t.get('timer_exit_pending'):
             t['timer_exit_pending']=True;t['timer_requested_at']=time.time();self.save()
-            LOG.info('TIME_STOP_DUE %s qty=%s deadline=%s V11.2',sym,q,self.timer_deadline(t))
+            LOG.info('%s %s qty=%s deadline=%s V%s','PROTECTION_EXIT_DUE' if t.get('hybrid_force_exit') else 'TIME_STOP_DUE',sym,q,self.timer_deadline(t),self.display_version(t))
         def fresh():
             positions=self.api.positions();orders=[o for o in self.api.orders() if o.get('symbol')==sym]
             for o in orders:
@@ -813,7 +941,7 @@ class Engine:
                     lid=t.get('order_ids',{}).get(o['orderId'])
                     if lid in t['links']:o['orderLinkId']=lid
             if any(not self.owned_order(o) for o in orders):
-                self.trade_stop(t,f'{sym}: сторонний ордер при V11.2 Time Stop.',False);return None
+                self.trade_stop(t,f'{sym}: сторонний ордер при гибридном Time Stop.',False);return None
             pos=next((p for p in positions if p.get('symbol')==sym),None)
             if not pos or pos.get('side')!=side or int(pos.get('positionIdx',0))!=0 or dec(pos.get('size'))!=q:return None
             return {o['orderLinkId']:o for o in orders}
@@ -821,8 +949,9 @@ class Engine:
         if opens is None:return
         # Never allow a delayed entry fill or an unexpected averaging order
         # to reopen exposure after the time exit.
-        if t.get('avg_link') or t.get('tp_links'):
-            self.trade_stop(t,f'{sym}: V11.2 обнаружил запрещённый ордер усреднения/тейка.',False);return
+        if (t.get('avg_link') and not self.is_v114(t)) or t.get('tp_links'):
+            self.trade_stop(t,f'{sym}: Гибридный цикл обнаружил запрещённый ордер усреднения/тейка.',False);return
+        if self.is_v114(t) and not self.average_settled(t,list(opens.values()),cancel=True):return
         entry=t['entry']
         if entry in opens:
             if time.time()-t.get('timer_cancel_at',0)>=2:
@@ -833,7 +962,7 @@ class Engine:
         active=t.get('stop_link')
         timer=t.get('timer_market_link')
         if any(lid not in (active,timer) for lid in opens):
-            self.trade_stop(t,f'{sym}: неизвестная активная заявка V11.2.',False);return
+            self.trade_stop(t,f'{sym}: неизвестная активная заявка гибридного цикла.',False);return
         if active:
             row=opens.get(active) or self.timer_order(t,active)
             if not row:return   # unknown insurance order: no blind competing submission
@@ -845,16 +974,16 @@ class Engine:
                 if (row.get('symbol')!=sym or row.get('orderLinkId')!=active
                     or row.get('side')!=opp or str(row.get('reduceOnly')).lower()!='true'
                     or str(row.get('closeOnTrigger')).lower()!='true'
-                    or dec(row.get('triggerPrice'))<=ZERO or dec(row.get('leavesQty') or row.get('qty'))<q):
+                    or dec(row.get('triggerPrice'))<=ZERO or dec(row.get('leavesQty') or row.get('qty'))<=ZERO or (not self.is_v114(t) and dec(row.get('leavesQty') or row.get('qty'))<q)):
                     self.trade_stop(t,f'{sym}: аварийная защита при Time Stop не подтверждена.',False);return
-            elif not t.get('timer_exit_links') and (status=='Filled' or dec(row.get('cumExecQty'))>ZERO):
+            elif not t.get('timer_exit_links') and not t.get('hybrid_force_exit') and (status=='Filled' or dec(row.get('cumExecQty'))>ZERO):
                 # Catastrophic stop won the race before timer submission.
                 t.pop('timer_exit_pending',None);t['stop_exit_pending']=True;self.save();return
         if timer:
             row=opens.get(timer) or self.timer_order(t,timer)
             if row:
                 if row.get('symbol')!=sym or row.get('orderLinkId')!=timer:
-                    self.trade_stop(t,f'{sym}: неверный ID V11.2 Time Stop.',False);return
+                    self.trade_stop(t,f'{sym}: неверный ID гибридного Time Stop.',False);return
                 if row.get('orderStatus') not in TERMINAL:return
             else:
                 reject=t.get('explicit_reduce_rejects',{}).get(timer)
@@ -864,7 +993,7 @@ class Engine:
             t['timer_market_link']=None;self.save()
         actual,cash,_,_=ledger(self.flat_executions(t),t['funding'].values())
         if actual!=(q if side=='Buy' else -q):return
-        if not t.get('timer_exit_links'):
+        if not t.get('timer_exit_links') and not t.get('hybrid_force_exit'):
             self.observe_negative(t,q,cash,self.api.ticker(sym))
             if not self.timer_due(t):self.save();return
         # Re-read quantity and orders after final quote. The still-live
@@ -877,33 +1006,38 @@ class Engine:
             if (current.get('orderStatus')!='Untriggered' or current.get('side')!=opp
                 or str(current.get('reduceOnly')).lower()!='true'
                 or str(current.get('closeOnTrigger')).lower()!='true'
-                or dec(current.get('leavesQty') or current.get('qty'))<q):return
+                or dec(current.get('leavesQty') or current.get('qty'))<=ZERO or (not self.is_v114(t) and dec(current.get('leavesQty') or current.get('qty'))<q)):return
         elif active:
             # Require exact terminal proof if the conditional disappeared
             # between the two snapshots. A triggered order may still fill.
             absent=self.timer_order(t,active)
             if not absent or absent.get('orderStatus') not in TERMINAL:return
-            if not t.get('timer_exit_links') and (absent.get('orderStatus')=='Filled' or dec(absent.get('cumExecQty'))>ZERO):return
+            if not t.get('timer_exit_links') and not t.get('hybrid_force_exit') and (absent.get('orderStatus')=='Filled' or dec(absent.get('cumExecQty'))>ZERO):return
         if time.time()-t.get('timer_market_at',0)<2:return
         if t.get('timer_market_attempts',0)>=3:
-            self.trade_stop(t,f'{sym}: остаток V11.2 Time Stop после трёх попыток; требуется сверка.',False);return
+            self.trade_stop(t,f'{sym}: остаток гибридного Time Stop после трёх попыток; требуется сверка.',False);return
         t['stop_seq']=t.get('stop_seq',0)+1;link=t['base']+'s'+str(t['stop_seq'])
         t.setdefault('stop_links',[]).append(link);t.setdefault('timer_exit_links',[]).append(link);t['links'].append(link)
         t['timer_market_link']=link;t['timer_market_at']=time.time()
         t['timer_market_attempts']=t.get('timer_market_attempts',0)+1;self.save()
         try:
             stamp=time.monotonic()
-            LOG.info('TIME_STOP_MARKET_REQUEST %s qty=%s due_to_request_ms=%s insurance=%s',sym,fmt(q),int(1000*(time.time()-t.get('timer_requested_at',time.time()))),active or 'terminal/none')
+            LOG.info('%s %s qty=%s due_to_request_ms=%s insurance=%s','PROTECTION_MARKET_REQUEST' if t.get('hybrid_force_exit') else 'TIME_STOP_MARKET_REQUEST',sym,fmt(q),int(1000*(time.time()-t.get('timer_requested_at',time.time()))),active or 'terminal/none')
             res=self.api.market_exit(sym,opp,fmt(q),link)
-            LOG.info('TIME_STOP_MARKET_ACK %s request_ms=%s',sym,int(1000*(time.monotonic()-stamp)))
+            LOG.info('%s %s request_ms=%s','PROTECTION_MARKET_ACK' if t.get('hybrid_force_exit') else 'TIME_STOP_MARKET_ACK',sym,int(1000*(time.monotonic()-stamp)))
             if res.get('orderId'):t.setdefault('order_ids',{})[res['orderId']]=link
             self.save()
         except ApiError as e:
             if e.code==110017:
                 t.setdefault('explicit_reduce_rejects',{})[link]=dict(code=e.code,time=time.time());self.save()
-            self.trade_stop(t,f'{sym}: V11.2 Time Stop не подтверждён ({e.code}); сверка по ID.',e.code not in (10003,10004,10005,10007,10008,10009,10010,10024,10027,10028))
+            self.trade_stop(t,f'{sym}: гибридный Time Stop не подтверждён ({e.code}); сверка по ID.',e.code not in (10003,10004,10005,10007,10008,10009,10010,10024,10027,10028))
         except Exception as e:
-            self.trade_stop(t,f'{sym}: V11.2 Time Stop не подтверждён; сверка по ID. {type(e).__name__}',not isinstance(e,TransportError) or e.retryable)
+            self.trade_stop(t,f'{sym}: гибридный Time Stop не подтверждён; сверка по ID. {type(e).__name__}',not isinstance(e,TransportError) or e.retryable)
+
+    def force_hybrid_exit(self,t,q):
+        if not t.get('timer_exit_links'):
+            t['hybrid_force_exit']=True;t['stop_exit_pending']=True;self.save()
+        self.hybrid_timer_exit(t,q)
 
     def timer_exit(self,t,q):
         if self.is_hybrid(t):return self.hybrid_timer_exit(t,q)
@@ -990,7 +1124,7 @@ class Engine:
         if not all(v.is_finite() for v in (bid,ask,last)) or not (0<bid<=ask and last>0):return ZERO
         if t.get('strategy_version',7)<8:return ZERO
         side=t['side'];taker=dec(t.get('taker','.00055'));tick=dec(t['tick'])
-        if self.is_hybrid(t):return hybrid_lock(q,side,cash,taker,tick,bid,ask,last)
+        if self.is_hybrid(t):return hybrid_lock(q,side,cash,taker,tick,bid,ask,last,V113_LEVELS if self.is_v113(t) else HYBRID_LEVELS)
         gap=ACTIVATION_GAP if self.is_negative_timer(t) else LEGACY_ACTIVATION_GAP
         if t.get('ladder_unbounded'):
             return uncapped_lock(q,side,cash,taker,tick,bid,ask,last,gap)
@@ -1064,12 +1198,18 @@ class Engine:
         # never weakened or reversed.
         widen=migrating and goal<=ZERO and not t.get('stop_exit_pending')
         def cancel_add():
+            if self.is_v114(t):return self.average_settled(t,orders,cancel=True)
             if t.get('avg_link') and (any(o.get('orderLinkId')==t['avg_link'] for o in orders)
                        or t.get('avg_state') in ('intent','submitted')):
                 try:self.cancel(t,t['avg_link']);t['avg_state']='protected';self.save()
                 except Exception:self.warn('protect-add:'+sym,f'{sym}: не подтверждена отмена усреднения при защитном выходе.')
+            return True
+        avg_wait=False
         if goal>ZERO or t.get('stop_exit_pending'):
-            cancel_add()
+            avg_wait=not cancel_add()
+            if self.is_v114(t) and t.get('stop_exit_pending'):
+                self.force_hybrid_exit(t,q);return True
+            if self.is_v114(t) and avg_wait:floor=hard_floor
             # A cancel or private lookup may consume the life of the public
             # quote. Get a fresh public snapshot or authenticated REST before
             # checking whether a new/amended trigger is still on the safe side.
@@ -1120,8 +1260,9 @@ class Engine:
                 # A hard stop must cover the actual position size, and
                 # remain at least as protective as the cycle's hard floor after fees/funding.
                 hard_meets=(old>=hard_target if side=='Buy' else old<=hard_target) and leaves==q
-                t['risk_ready']=hard_meets and not migrating
+                t['risk_ready']=hard_meets and not migrating and not avg_wait
                 if t.get('stop_exit_pending'):
+                    if self.is_v114(t):self.force_hybrid_exit(t,q);return True
                     cancel_add()
                     # Previous stop cancellation was requested after a
                     # breached new risk floor. Wait for explicit terminal
@@ -1135,6 +1276,11 @@ class Engine:
                 if meets:
                     t['stop_state']='live';t['stop_price']=fmt(old)
                     t.pop('stop_amend_at',None)
+                    if self.is_v114(t):
+                        prior_qty=dec(t.get('protected_qty'))
+                        t['protected_qty']=fmt(q);t['protected_floor']=fmt(floor)
+                        if prior_qty!=q and t.get('avg_link'):
+                            LOG.info('AVG_STOP_RESIZED %s qty=%s floor=%s trigger=%s',sym,fmt(q),fmt(floor),fmt(old))
                     previous=dec(t.get('confirmed_floor'))
                     # First negative stop also needs a confirmation notification;
                     # V8 used zero as the initial placeholder, not a real stop.
@@ -1147,7 +1293,9 @@ class Engine:
                     if migrating:
                         t.pop('loss_migration_pending',None)
                         LOG.info('V10.7 LOSS MIGRATION CONFIRMED %s: floor=%s trigger=%s qty=%s',sym,floor,old,q)
-                    t['risk_ready']=hard_meets
+                    t['risk_ready']=hard_meets and not avg_wait
+                    if self.is_v114(t) and self.timer_protected(t):self.clear_negative_clock(t)
+                    if self.is_v114(t) and t.get('avg_terminal') and dec(t.get('avg_terminal_qty'))!=dec(t.get('avg_seen_qty')):t['risk_ready']=False
                     self.save();return False
                 # Preserve the more protective existing price, even if fees
                 # or partial exits would justify loosening it.
@@ -1159,6 +1307,7 @@ class Engine:
                     # safely after canceling and reconciling the old stop.
                     hard_safe=(hard_target+tick<=last and hard_target+tick<=bid) if side=='Buy' else (hard_target-tick>=last and hard_target-tick>=ask)
                     if not hard_safe and not hard_meets:
+                        if self.is_v114(t):self.force_hybrid_exit(t,q);return True
                         t['stop_exit_pending']=True;t['risk_ready']=False;t['stop_cancel_at']=time.time();self.save()
                         cancel_add()
                         try:self.cancel(t,active)
@@ -1181,6 +1330,7 @@ class Engine:
         # a reduce-only market exit honors protection intent as closely as possible.
         market=bool(t.get('stop_exit_pending')) or not safe
         if market:
+            if self.is_v114(t):self.force_hybrid_exit(t,q);return True
             cancel_add()
             if time.time()-t.get('stop_market_at',0)<2:return True
             if t.get('stop_market_attempts',0)>=3:
@@ -1247,6 +1397,11 @@ class Engine:
         t['last_q']=fmt(q);t['cash']=fmt(cash);t['fees']=fmt(fees);t['funding_net']=fmt(funding)
         entry_fills=[x for x in ex if x.get('orderLinkId')==t['entry']]
         avg_fills=[x for x in ex if t['avg_link'] and x.get('orderLinkId')==t['avg_link']]
+        if self.is_v114(t) and t.get('avg_link'):
+            t['avg_seen_qty']=fmt(sum((dec(x['execQty']) for x in avg_fills),ZERO))
+            if dec(t['avg_seen_qty'])>dec(t.get('avg_requested_qty')):
+                self.trade_stop(t,f'{sym}: объём исполнения добора превышает запрос.',False);return
+            self.average_settled(t,orders,cancel=bool(avg_fills or not self.s['enabled'] or t.get('avg_cancel_pending')))
         if avg_fills and not t['avg_notified']:
             t['avg_notified']=True;self.save()
             self.push(f"➕ DEMO | {sym}: усреднение исполнено (частично или полностью). Пересчитываю защиту и параметры выхода.")
@@ -1254,7 +1409,7 @@ class Engine:
         if not t['initial'] and entry_fills and not entry_live:
             eq=sum((dec(x['execQty']) for x in entry_fills),ZERO)
             if eq>0:t['initial']=fmt(sum((dec(x['execQty'])*dec(x['execPrice']) for x in entry_fills),ZERO)/eq)
-        if not self.s['enabled'] and t.get('avg_link'):
+        if not self.s['enabled'] and t.get('avg_link') and not self.is_v114(t):
             for o in orders:
                 if o.get('orderLinkId')==t['avg_link']:
                     self.cancel(t,t['avg_link']);t['avg_state']='paused';self.save()
@@ -1282,6 +1437,9 @@ class Engine:
             missing_reduce=[];explicit_missing=[]
             for link in t['links']:
                 if link==t['entry']:continue
+                if self.is_v114(t) and link==t.get('avg_link'):
+                    if not self.average_settled(t,orders,cancel=True):return
+                    continue
                 order=self.api.order(sym,link)
                 if order and (order.get('symbol')!=sym or order.get('orderLinkId')!=link):
                     t.pop('flat_reduce_proof',None);self.trade_stop(t,f'{sym}: ответ истории ордера не соответствует ID.',False);return
@@ -1331,9 +1489,11 @@ class Engine:
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
                         averaged=bool(avg_fills),closed_at=closed_at,duration=max(0,closed_at-entered_at),signal_id=t['signal_id'],circles=t.get('circles',1),
                         strategy_version=t.get('strategy_version',7),risk_version=t.get('risk_version',9),floor_goal=t.get('floor_goal','0'),
-                        loss_floor=None if t.get('timer_only') and not self.is_hybrid(t) else fmt(cycle_loss_floor(t)),timer_only=bool(t.get('timer_only')),timer_mode=t.get('timer_mode'),hybrid_v112=self.is_hybrid(t),timer_seconds=t.get('timer_seconds'),time_exit=any(e.get('orderLinkId') in t.get('timer_exit_links',[]) for e in ex),loss_migration_unconfirmed=bool(t.get('loss_migration_pending')),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
+                        loss_floor=None if t.get('timer_only') and not self.is_hybrid(t) else fmt(cycle_loss_floor(t)),timer_only=bool(t.get('timer_only')),timer_mode=t.get('timer_mode'),hybrid_v112=self.is_hybrid(t),hybrid_v113=self.is_v113(t),hybrid_v114=self.is_v114(t),timer_seconds=self.negative_seconds(t) if self.is_negative_timer(t) else t.get('timer_seconds'),time_exit=not bool(t.get('hybrid_force_exit')) and any(e.get('orderLinkId') in t.get('timer_exit_links',[]) for e in ex),loss_migration_unconfirmed=bool(t.get('loss_migration_pending')),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
+            hard_stop=(not t.get('timer_only') or self.is_hybrid(t)) and result['protective_exit'] and not result['time_exit'] and (dec(t.get('confirmed_floor'))<=ZERO if self.is_hybrid(t) else dec(t.get('floor_goal'))<=ZERO) and cash<ZERO
+            result['hard_stop_exit']=hard_stop
             self.s['closed'].append(result)
             self.s['trade'].pop(sym,None);self.save()
             if recovered:
@@ -1342,14 +1502,12 @@ class Engine:
                 # verification can lift the episode (or explicit Start).
                 self.fault(f'{sym}: закрытие подтверждено, проверяю остальные позиции.',True)
                 self.push(f'✅ {sym}: закрытие подтверждено полным журналом исполнений и отсутствием позиции/ордера. Слот освобождён.')
-            hard_stop=(not t.get('timer_only') or self.is_hybrid(t)) and result['protective_exit'] and not result['time_exit'] and (dec(t.get('confirmed_floor'))<=ZERO if self.is_hybrid(t) else dec(t.get('floor_goal'))<=ZERO) and cash<ZERO
-            result['hard_stop_exit']=hard_stop;self.save()
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             dur=self.duration_text(result['duration'])
             v=t.get('strategy_version',7)
-            display_v='11.2' if self.is_hybrid(t) else '11.1' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
+            display_v=self.display_version(t)
             if result['time_exit']:
-                self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {'55 сек непрерывного минуса' if self.is_hybrid(t) else '2 мин непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
+                self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {str(self.negative_seconds(t))+' сек непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
             elif hard_stop:
                 migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
                 self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
@@ -1385,9 +1543,9 @@ class Engine:
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             mark='🟢' if t['side']=='Buy' else '🔴'
             v=t.get('strategy_version',7)
-            display_v='11.2' if self.is_hybrid(t) else '11.1' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
+            display_v=self.display_version(t)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
-            timer_label=' · Time Stop 55 сек · аварийный −20 (ожидает подтверждения)' if self.is_hybrid(t) else ' · Time Stop 2 мин минуса' if self.is_negative_timer(t) else ' · Time Stop 8 ч' if t.get('timer_only') else ''
+            timer_label=f' · Time Stop {self.negative_seconds(t)} сек · аварийный −20 (ожидает подтверждения)' if self.is_hybrid(t) else ' · Time Stop 2 мин минуса' if self.is_negative_timer(t) else ' · Time Stop 8 ч' if t.get('timer_only') else ''
             self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
@@ -1398,6 +1556,8 @@ class Engine:
                 self.timer_exit(t,q);return
         cycle_target=V10_FINAL_TARGET if t.get('strategy_version',7)>=10 else (FINAL_TARGET if t.get('strategy_version',7)>=8 else TARGET)
         quote=getattr(self.api,'management_ticker',self.api.ticker)(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
+        if self.is_v114(t) and any(e.get('orderLinkId') in t.get('stop_links',[]) and e.get('side')!=t['side'] for e in ex) and not t.get('timer_exit_links'):
+            self.force_hybrid_exit(t,q);return
         if self.is_negative_timer(t):
             self.observe_negative(t,q,cash,quote)
             if self.timer_due(t) and not self.is_hybrid(t):
@@ -1535,11 +1695,12 @@ class Engine:
             confirmed=t.get('confirmed_floor') if ready else 'не подтверждён'
             target=max(HYBRID_LOSS_FLOOR,dec(t.get('floor_goal')) if dec(t.get('floor_goal'))>ZERO else HYBRID_LOSS_FLOOR)
             detail=f'🛡 Биржевой стоп: {confirmed} USDT · запрос {fmt(target)} · {t.get("stop_state","нет")}'
+            if self.is_v114(t):detail+=f'\n➕ Добор: {t.get("avg_state","нет")} · исполнено {t.get("avg_seen_qty","0")} / {t.get("avg_requested_qty","—")}'
             if t.get('timer_exit_pending'):return detail+'\n⏱ Time Stop: закрытие ожидает подтверждения'
             if dec(t.get('confirmed_floor'))>ZERO:return detail+' · лестница'
             deadline=self.timer_deadline(t)
             remaining=self.duration_text(deadline-time.time()) if deadline is not None else 'сброшен/ожидает свежей сверки'
-            return detail+f'\n⏱ Time Stop: {remaining}'
+            return detail+f'\n⏱ Time Stop {self.negative_seconds(t)} сек: {remaining}'
         if t.get('timer_only'):
             if t.get('timer_exit_pending'):return '⏱ Time Stop: закрытие ожидает подтверждения'
             if dec(t.get('floor_goal'))<=ZERO:
@@ -1594,19 +1755,23 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            return f'▶️ DEMO/Cross V11.2: новые входы разрешены. ×5 · 7 общих слотов (двойных до 2) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥750 тыс. USDT · фильтр спреда выключен · $200 без усреднения · Time Stop 55 сек непрерывного минуса + аварийный −20 (новые); старые циклы сохранены · частая лестница без потолка, запас +0,10 · один подтверждённый повтор.'
+            return f'▶️ DEMO/Cross V11.4: новые входы разрешены. ×5 · 7 общих слотов (двойных до 2) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥750 тыс. USDT · фильтр спреда выключен · $200 + один добор $200 на −1,5% · Time Stop 120 сек непрерывного минуса + аварийный −20 (новые); старые циклы сохранены · ранняя защита +0,35 · лестница без потолка, запас +0,10 · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.s['recovery']=None;self.last_error=''
             self.recovery_good=0;self.s['retry_pending'].clear();self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
             for t in self.s['trade'].values():
+                if self.is_v114(t) and t.get('avg_link'):
+                    try:self.average_settled(t,[o for o in self.api.orders() if o.get('symbol')==t['symbol']],cancel=True)
+                    except Exception:self.warn('avg-pause:'+t['symbol'],'Отмена добора на паузе ожидает сверки.')
+                    continue
                 if t['avg_link'] and t['avg_state'] in ('intent','submitted'):
                     try:self.cancel(t,t['avg_link']);t['avg_state']='paused'
                     except Exception:pass
             self.save();return '⏸ Новые входы остановлены вручную. Автовосстановление отключено до «Старт». Тейки и защита открытых позиций продолжают обслуживаться.'
         if text in ('💰 Баланс','/balance'):
             w=self.api.wallet()
-            return f"💰 DEMO BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНачальная маржа при 7 входах по $200 ≈ $280 без комиссий. Cross использует общий баланс; это не предел потерь."
+            return f"💰 DEMO BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНачальная маржа при 7 входах по $200 ≈ $280, после семи доборов ≈ $560 без комиссий. Cross использует общий баланс; это не предел потерь."
         if text in ('📂 Позиции','/positions'):
             pos=self.api.positions()
             if not pos:return '📂 Открытых позиций нет.\n'+self.status_lines()
@@ -1623,7 +1788,7 @@ class Engine:
                 t=self.s['trade'].get(p['symbol']);mark=dec(p.get('markPrice'));q=dec(p.get('size'))
                 if not t or not mark or t.get('cash') is None or dec(t.get('last_q'))!=q:
                     complete=False;continue
-                floating+=dec(t['cash'])+(q*mark if t['side']=='Buy' else -q*mark)-q*mark*D('.00055')
+                floating+=dec(t['cash'])+(q*mark if t['side']=='Buy' else -q*mark)-q*mark*dec(t.get('taker','.00055'))
             doubles=[x for x in cl if x.get('circles',1)==2]
             double_pnl=sum((dec(x['pnl']) for x in doubles),ZERO)
             by_signal=f'\n1 кружок (закрыто): {n-len(doubles)} · PnL {pnl-double_pnl:+.4f} USDT\n2 кружка (закрыто): {len(doubles)} · PnL {double_pnl:+.4f} USDT'
@@ -1633,20 +1798,24 @@ class Engine:
             v9=[x for x in cl if x.get('risk_version')==9]
             v9pnl=sum((dec(x['pnl']) for x in v9),ZERO)
             by_signal+=f'\nV9 (закрыто с новой защитой): {len(v9)} · PnL {v9pnl:+.4f} USDT · отрицательные защитные выходы {sum(bool(x.get("protective_exit")) and dec(x["pnl"])<ZERO for x in v9)}'
-            v10=[x for x in cl if x.get('strategy_version')==10]
+            v10=[x for x in cl if x.get('strategy_version')==10 and not x.get('timer_only')]
             by_signal+=f'\nV10 (закрыто): {len(v10)} · PnL {sum((dec(x["pnl"]) for x in v10),ZERO):+.4f} USDT · стоп-лоссов {sum(bool(x.get("hard_stop_exit")) for x in v10)}'
             v104=[x for x in cl if x.get('loss_floor')==fmt(PREVIOUS_LOSS_FLOOR) and not x.get('ladder_unbounded')]
             by_signal+=f'\nV10.4 (стоп −8, закрыто): {len(v104)} · PnL {sum((dec(x["pnl"]) for x in v104),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v104)}'
-            v105=[x for x in cl if x.get('ladder_unbounded')]
+            v105=[x for x in cl if x.get('ladder_unbounded') and not x.get('timer_only')]
             by_signal+=f'\nV10.5 (без потолка, закрыто): {len(v105)} · PnL {sum((dec(x["pnl"]) for x in v105),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v105)}'
             v107=[x for x in cl if x.get('loss_floor')==fmt(NEW_LOSS_FLOOR)]
             by_signal+=f'\nV10.7 (запрос −50, закрыто): {len(v107)} · PnL {sum((dec(x["pnl"]) for x in v107),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v107)}'
             timers=[x for x in cl if x.get('timer_only') and x.get('timer_mode')!='negative_continuous']
             v11=[x for x in cl if x.get('timer_mode')=='negative_continuous' and not x.get('hybrid_v112')]
-            v112=[x for x in cl if x.get('hybrid_v112')]
+            v112=[x for x in cl if x.get('hybrid_v112') and not x.get('hybrid_v113')]
+            v113=[x for x in cl if x.get('hybrid_v112') and x.get('hybrid_v113') and not x.get('hybrid_v114')]
+            v114=[x for x in cl if x.get('hybrid_v112') and x.get('hybrid_v114')]
             by_signal+=f'\nV10.9 (Time Stop, закрыто): {len(timers)} · PnL {sum((dec(x["pnl"]) for x in timers),ZERO):+.4f} USDT · по таймеру {sum(bool(x.get("time_exit")) for x in timers)}'
             by_signal+=f'\nV11 (2 мин минуса, закрыто): {len(v11)} · PnL {sum((dec(x["pnl"]) for x in v11),ZERO):+.4f} USDT · по таймеру {sum(bool(x.get("time_exit")) for x in v11)}'
             by_signal+=f'\nV11.2 (55 сек + −20, закрыто): {len(v112)} · PnL {sum((dec(x["pnl"]) for x in v112),ZERO):+.4f} USDT · TIME STOP {sum(bool(x.get("time_exit")) for x in v112)} · аварийных стопов {sum(bool(x.get("hard_stop_exit")) for x in v112)}'
+            by_signal+=f'\nV11.3 (120 сек + защита 0,35 + −20, закрыто): {len(v113)} · PnL {sum((dec(x["pnl"]) for x in v113),ZERO):+.4f} USDT · TIME STOP {sum(bool(x.get("time_exit")) for x in v113)} · аварийных стопов {sum(bool(x.get("hard_stop_exit")) for x in v113)}'
+            by_signal+=f'\nV11.4 (120 сек + добор 1,5% + −20, закрыто): {len(v114)} · PnL {sum((dec(x["pnl"]) for x in v114),ZERO):+.4f} USDT · TIME STOP {sum(bool(x.get("time_exit")) for x in v114)} · аварийных стопов {sum(bool(x.get("hard_stop_exit")) for x in v114)}'+f' · доборов {sum(bool(x.get("averaged")) for x in v114)}'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
             if self.session_unreconciled():note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.session_unreconciled())} (не включены в итог)."
             if self.s.get('stats_session'):
@@ -1658,7 +1827,7 @@ class Engine:
             counts={k:v-baseline.get('skip_reasons',{}).get(k,0) for k,v in self.s['skip_reasons'].items()}
             reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(counts.items(),key=lambda kv:-kv[1]) if v>0)
             recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in [row for row in self.s['recent_skips'] if row['time']>=baseline.get('started_at',0)][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']-baseline.get('signals',0)}\nПропущено: {self.s['skipped']-baseline.get('skipped',0)}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/2\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 2, без резервирования.\nОборот 24ч ≥750 тыс. USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Time Stop 55 сек непрерывного минуса + биржевой аварийный −20 для новых циклов $200 без усреднения; старые циклы сохранены. Положительная защита сохраняется. Фактический итог может отличаться."
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']-baseline.get('signals',0)}\nПропущено: {self.s['skipped']-baseline.get('skipped',0)}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/2\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 2, без резервирования.\nОборот 24ч ≥750 тыс. USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Time Stop 120 сек непрерывного минуса + биржевой аварийный −20 для новых циклов $200 + один добор $200 на −1,5%; ранняя защита +0,35; старые циклы сохранены. Положительная защита сохраняется. Фактический итог может отличаться."
             msg+='\n'+self.status_lines()
             rc={k:v-baseline.get('retry_counts',{}).get(k,0) for k,v in self.s['retry_counts'].items()}
             msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)-baseline.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
@@ -1666,4 +1835,4 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO V11.2 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 2) · $200 без усреднения\nTime Stop 55 сек непрерывного минуса + аварийный −20 (новые); старые циклы сохранены · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥750 тыс. USDT/24ч · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V11.4 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 2) · $200 + один добор $200 на −1,5%\nTime Stop 120 сек непрерывного минуса + аварийный −20 (новые); старые циклы сохранены · ранняя защита +0,35 · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥750 тыс. USDT/24ч · спред без фильтра\nУправление кнопками ниже."

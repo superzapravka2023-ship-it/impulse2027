@@ -122,7 +122,8 @@ class Bybit:
         return self.call('/v5/order/amend',{'category':'linear','symbol':s,'orderLinkId':link,
             'qty':str(qty),'triggerPrice':str(trigger)},True)
     def market_exit(self,s,side,qty,link):
-        # Protective emergency exit, only after previous conditional order is terminal.
+        # Protective reduce-only exit. Hybrid timer may retain a verified insurance order;
+        # the engine reconciles the exact position, order identities and remainder.
         # No entry slippage limit here: a market exit may slip substantially.
         return self.call('/v5/order/create',{'category':'linear','symbol':s,'side':side,'qty':str(qty),
             'orderLinkId':link,'positionIdx':0,'reduceOnly':True,'closeOnTrigger':True,

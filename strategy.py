@@ -7,11 +7,15 @@ D = Decimal
 ZERO=D('0')
 NOTIONAL=D('100') # legacy cycles
 HYBRID_NOTIONAL=D('200')
+V114_ADD_NOTIONAL=D('200')
+V114_ADD_MOVE=D('.015')
 HYBRID_LOSS_FLOOR=D('-20')
 HYBRID_GAP=D('.10')
 HYBRID_CUSHION=D('.04')
 HYBRID_LEVELS=tuple(map(D,('.60','.80','.95','1.00','1.10','1.20','1.40')))
 HYBRID_STEP=D('.20')
+V113_EARLY_FLOOR=D('.35')
+V113_LEVELS=(V113_EARLY_FLOOR,)+HYBRID_LEVELS
 MIN_TURNOVER_24H=D('750000') # USDT perpetual quote turnover at entry
 TARGET=D('0.30')
 LEVERAGE=5
@@ -101,8 +105,8 @@ def qty_for(notional,price,step,minqty,minnotional,maxqty):
         raise ValueError('Номинал не соответствует лимитам контракта')
     return q
 
-def average_price(initial,side,tick):
-    p=dec(initial)*(1-AVERAGE_MOVE if side=='Buy' else 1+AVERAGE_MOVE)
+def average_price(initial,side,tick,move=AVERAGE_MOVE):
+    p=dec(initial)*(1-dec(move) if side=='Buy' else 1+dec(move))
     return floor_step(p,tick) if side=='Buy' else ceil_step(p,tick)
 
 def exit_price(qty,side,cash,fee,tick,target=TARGET):
@@ -140,8 +144,8 @@ def protection_price(qty,side,cash,taker,tick,floor):
 
 def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS,activation_gap=ACTIVATION_GAP,cushion=STOP_CUSHION):
     # Activation uses the immediately executable side, not theoretical mid/mark.
-    # A stop must also sit strictly behind last traded price and have $0.02
-    # extra room beyond the modeled fill at the stop.
+    # A stop must also sit strictly behind last traded price and have a cohort-specific
+    # cushion beyond the modeled fill at the stop.
     q,c,f,k,b,a,l=map(dec,(qty,cash,taker,tick,bid,ask,last))
     if not (q>0 and b>0 and a>=b and l>0):return ZERO
     touch=b if side=='Buy' else a
@@ -178,8 +182,8 @@ def uncapped_lock(qty,side,cash,taker,tick,bid,ask,last,activation_gap=ACTIVATIO
     return eligible_lock(q,side,c,f,k,b,a,l,(D('.30'),D('.50'),D('.80'),D('1.00')),activation_gap)
 
 
-def hybrid_lock(qty,side,cash,taker,tick,bid,ask,last):
-    """V11.2: exact custom net floors, then unlimited $0.20 increments."""
+def hybrid_lock(qty,side,cash,taker,tick,bid,ask,last,levels=HYBRID_LEVELS):
+    """Hybrid net floors by persisted cohort, then unlimited $0.20 increments."""
     q,c,f,k,b,a,l=map(dec,(qty,cash,taker,tick,bid,ask,last))
     if not (q>0 and k>0 and b>0 and a>=b and l>0):return ZERO
     touch=b if side=='Buy' else a
@@ -189,10 +193,10 @@ def hybrid_lock(qty,side,cash,taker,tick,bid,ask,last):
     cap=min(exit_net(q,side,c,touch,f)-HYBRID_GAP,
             exit_net(q,side,c,touch*slip,f)-HYBRID_CUSHION,
             exit_net(q,side,c,boundary*slip,f))
-    if cap>=HYBRID_LEVELS[-1]:
-        candidate=HYBRID_LEVELS[-1]+floor_step(cap-HYBRID_LEVELS[-1],HYBRID_STEP)
+    if cap>=levels[-1]:
+        candidate=levels[-1]+floor_step(cap-levels[-1],HYBRID_STEP)
         if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),HYBRID_GAP,HYBRID_CUSHION)==candidate:return candidate
-        if candidate>HYBRID_LEVELS[-1]:
+        if candidate>levels[-1]:
             candidate-=HYBRID_STEP
             if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),HYBRID_GAP,HYBRID_CUSHION)==candidate:return candidate
-    return eligible_lock(q,side,c,f,k,b,a,l,HYBRID_LEVELS,HYBRID_GAP,HYBRID_CUSHION)
+    return eligible_lock(q,side,c,f,k,b,a,l,levels,HYBRID_GAP,HYBRID_CUSHION)
