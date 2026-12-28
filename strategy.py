@@ -5,7 +5,13 @@ import re, hashlib
 
 D = Decimal
 ZERO=D('0')
-NOTIONAL=D('100')
+NOTIONAL=D('100') # legacy cycles
+HYBRID_NOTIONAL=D('200')
+HYBRID_LOSS_FLOOR=D('-20')
+HYBRID_GAP=D('.10')
+HYBRID_CUSHION=D('.04')
+HYBRID_LEVELS=tuple(map(D,('.60','.80','.95','1.00','1.10','1.20','1.40')))
+HYBRID_STEP=D('.20')
 MIN_TURNOVER_24H=D('750000') # USDT perpetual quote turnover at entry
 TARGET=D('0.30')
 LEVERAGE=5
@@ -38,7 +44,7 @@ def dec(v):
 def cycle_loss_floor(trade):
     # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
-    if floor not in (LOSS_FLOOR,PREVIOUS_LOSS_FLOOR,NEW_LOSS_FLOOR):
+    if floor not in (LOSS_FLOOR,PREVIOUS_LOSS_FLOOR,NEW_LOSS_FLOOR,HYBRID_LOSS_FLOOR):
         raise ValueError('Некорректный сохранённый стоп цикла')
     return floor
 
@@ -132,7 +138,7 @@ def protection_price(qty,side,cash,taker,tick,floor):
     if side=='Buy':return ceil_step((g-c)/(q*(1-f)*(1-STOP_SLIP)),k)
     return floor_step((c-g)/(q*(1+f)*(1+STOP_SLIP)),k)
 
-def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS,activation_gap=ACTIVATION_GAP):
+def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS,activation_gap=ACTIVATION_GAP,cushion=STOP_CUSHION):
     # Activation uses the immediately executable side, not theoretical mid/mark.
     # A stop must also sit strictly behind last traded price and have $0.02
     # extra room beyond the modeled fill at the stop.
@@ -144,7 +150,7 @@ def eligible_lock(qty,side,cash,taker,tick,bid,ask,last,levels=LOCK_LEVELS,activ
     for floor in reversed(levels):
         trigger=protection_price(q,side,c,f,k,floor)
         valid=(trigger+k<=l and trigger+k<=b) if side=='Buy' else (trigger-k>=l and trigger-k>=a)
-        if trigger>0 and valid and net>=floor+dec(activation_gap) and est>=floor+STOP_CUSHION:return floor
+        if trigger>0 and valid and net>=floor+dec(activation_gap) and est>=floor+dec(cushion):return floor
     return ZERO
 
 def uncapped_lock(qty,side,cash,taker,tick,bid,ask,last,activation_gap=ACTIVATION_GAP):
@@ -170,3 +176,23 @@ def uncapped_lock(qty,side,cash,taker,tick,bid,ask,last,activation_gap=ACTIVATIO
             candidate-=D('.50')
             if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),activation_gap)==candidate:return candidate
     return eligible_lock(q,side,c,f,k,b,a,l,(D('.30'),D('.50'),D('.80'),D('1.00')),activation_gap)
+
+
+def hybrid_lock(qty,side,cash,taker,tick,bid,ask,last):
+    """V11.2: exact custom net floors, then unlimited $0.20 increments."""
+    q,c,f,k,b,a,l=map(dec,(qty,cash,taker,tick,bid,ask,last))
+    if not (q>0 and k>0 and b>0 and a>=b and l>0):return ZERO
+    touch=b if side=='Buy' else a
+    slip=1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP
+    boundary=floor_step(min(b,l)-k,k) if side=='Buy' else ceil_step(max(a,l)+k,k)
+    if boundary<=0:return ZERO
+    cap=min(exit_net(q,side,c,touch,f)-HYBRID_GAP,
+            exit_net(q,side,c,touch*slip,f)-HYBRID_CUSHION,
+            exit_net(q,side,c,boundary*slip,f))
+    if cap>=HYBRID_LEVELS[-1]:
+        candidate=HYBRID_LEVELS[-1]+floor_step(cap-HYBRID_LEVELS[-1],HYBRID_STEP)
+        if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),HYBRID_GAP,HYBRID_CUSHION)==candidate:return candidate
+        if candidate>HYBRID_LEVELS[-1]:
+            candidate-=HYBRID_STEP
+            if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),HYBRID_GAP,HYBRID_CUSHION)==candidate:return candidate
+    return eligible_lock(q,side,c,f,k,b,a,l,HYBRID_LEVELS,HYBRID_GAP,HYBRID_CUSHION)

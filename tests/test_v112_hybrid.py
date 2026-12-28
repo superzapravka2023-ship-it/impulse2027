@@ -1,0 +1,171 @@
+import unittest,tempfile,time,random
+from unittest.mock import patch
+from strategy import *
+from engine import Engine
+from state import Store
+from test_engine import Fake
+from bybit import ApiError,TransportError
+
+class HybridTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.store=Store(self.tmp.name,'demo')
+        self.api=Fake();self.notes=[];self.clock=1000.
+        self.p=patch('engine.time.monotonic',side_effect=lambda:self.clock);self.p.start()
+        self.e=Engine(self.api,self.store,self.notes.append)
+        self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
+    def tearDown(self):
+        self.p.stop();self.store.close();self.tmp.cleanup()
+    def tick(self,delta=1):
+        self.clock+=delta;self.e.tick()
+    def elapse(self,sec):
+        while sec>0:
+            step=min(10,sec);self.tick(step);sec-=step
+    def price(self,bid,ask=None):
+        self.api.quote.update(bid1Price=str(bid),ask1Price=str(ask if ask is not None else D(str(bid))+D('.001')),lastPrice=str(bid))
+    def open(self,side='Buy',message=1,sym='BELUSDT'):
+        c,w=('🟢','up') if side=='Buy' else ('🔴','down')
+        self.e.handle_message(message,time.time(),f'{c} {sym} {w} to 3.5%')
+        self.tick();self.tick()
+        return self.e.s['trade'][sym]
+    def advance_due(self,t):
+        # Deadline is monotonic from first observed loss, not entry timestamp.
+        remain=55-(self.clock-t['negative_since'])
+        self.elapse(remain)
+    def restart(self):
+        self.store.save();self.store.close();self.store=Store(self.tmp.name,'demo')
+        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+    def settle(self,t):
+        self.tick();self.tick();t['settle_since']=time.time()-10;self.tick()
+    def test_new_position_200_no_average_and_full_stop_both_sides(self):
+        for side,sym,i in [('Buy','BELUSDT',1),('Sell','ABCUSDT',2)]:
+            t=self.open(side,i,sym)
+            q=D(self.api.ps[sym]['size']);self.assertGreater(q*10,D('199'))
+            self.assertLessEqual(q*10,200)
+            self.assertTrue(self.e.is_hybrid(t));self.assertEqual(t['timer_seconds'],55)
+            self.assertEqual(t['avg_state'],'disabled');self.assertIsNone(t['avg_link'])
+            self.assertEqual(t['tp_links'],[]);self.assertEqual(t['confirmed_floor'],'-20')
+            o=self.api.os[t['stop_link']]
+            self.assertEqual(D(o['qty']),q);self.assertTrue(o['reduceOnly']);self.assertTrue(o['closeOnTrigger'])
+            self.assertEqual(o['side'],'Sell' if side=='Buy' else 'Buy')
+            trigger=D(o['triggerPrice']);cash=D(t['cash'])
+            self.assertGreaterEqual(exit_net(q,side,cash,trigger*(1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP),D(t['taker'])),D('-20'))
+            self.assertTrue(t['risk_ready'])
+        self.assertEqual(len(self.api.created),2);self.assertTrue(self.e.recovery_verified())
+    def test_timer_55_not_before_and_insurance_not_cancelled(self):
+        t=self.open();lid=t['stop_link']
+        remain=54-(self.clock-t['negative_since']);self.elapse(remain)
+        self.assertFalse(self.api.market_exits);self.assertIn(lid,self.api.os)
+        self.tick()
+        self.assertEqual(len(self.api.market_exits),1)
+        self.assertEqual(t['stop_link'],lid);self.assertIn(lid,self.api.os)
+        self.assertNotEqual(t['timer_market_link'],lid)
+        self.settle(t)
+        self.assertFalse(self.api.ps);self.assertFalse(self.api.os)
+        r=self.e.s['closed'][0];self.assertTrue(r['hybrid_v112']);self.assertTrue(r['time_exit']);self.assertFalse(r['hard_stop_exit'])
+        self.assertIn('55 сек',self.notes[-1]);self.assertIn('TIME STOP 1',self.e.command('/stats'))
+    def test_positive_reset_restarts_full_55(self):
+        t=self.open();self.elapse(52);self.price('10.025');self.tick()
+        self.assertGreater(D(t['negative_net']),0);self.assertNotIn('negative_since',t)
+        self.assertFalse(self.api.market_exits);self.elapse(30)
+        self.price('10');self.tick();self.elapse(54);self.assertFalse(self.api.market_exits)
+        self.tick();self.assertEqual(len(self.api.market_exits),1)
+    def test_final_quote_positive_cancels_timer_without_removing_insurance(self):
+        t=self.open();lid=t['stop_link']
+        self.elapse(54-(self.clock-t['negative_since']))
+        old=self.api.quote.copy();positive=dict(old,bid1Price='10.025',ask1Price='10.026',lastPrice='10.025')
+        quotes=iter([old,positive]);self.api.ticker=lambda _:next(quotes,positive)
+        self.tick();self.assertFalse(self.api.market_exits);self.assertNotIn('timer_exit_pending',t);self.assertIn(lid,self.api.os)
+    def test_positive_ladder_amends_same_order_and_skips_steps(self):
+        t=self.open();link=t['stop_link'];self.price('10.06');self.tick();self.tick()
+        self.assertGreaterEqual(D(t['confirmed_floor']),D('.60'));self.assertEqual(t['stop_link'],link)
+        self.assertEqual(len(self.api.stop_created),1);self.assertEqual(len(self.api.stop_amends),1)
+        self.price('12.0');self.tick();self.tick();self.assertGreater(D(t['confirmed_floor']),20)
+        stop=self.api.os[link]['triggerPrice'];self.price('10.5');self.tick()
+        self.assertEqual(self.api.os[link]['triggerPrice'],stop)
+        self.assertFalse(self.api.market_exits);self.assertNotIn('negative_since',t)
+    def test_unconfirmed_ladder_does_not_disable_timer(self):
+        t=self.open();link=t['stop_link']
+        def ack(*a):self.api.stop_amends.append(a);return {'orderId':'exchange-'+link}
+        self.api.amend_stop=ack
+        self.price('10.06');self.tick()
+        self.assertGreater(D(t['floor_goal']),0);self.assertEqual(t['confirmed_floor'],'-20')
+        self.price('10');self.tick();self.elapse(54);self.assertFalse(self.api.market_exits)
+        self.tick();self.assertEqual(len(self.api.market_exits),1);self.assertIn(link,self.api.os)
+    def test_hard_trigger_not_timer(self):
+        t=self.open();lid=t['stop_link'];q=self.api.ps['BELUSDT']['size']
+        self.api.fill('BELUSDT','Sell',q,'9',lid,False);self.settle(t)
+        r=self.e.s['closed'][0];self.assertTrue(r['hard_stop_exit']);self.assertFalse(r['time_exit'])
+        self.assertIn('STOP-LOSS',self.notes[-1]);self.assertFalse(self.api.market_exits)
+    def test_triggered_insurance_already_executing_blocks_timer(self):
+        t=self.open();lid=t['stop_link'];self.api.os[lid]['orderStatus']='Triggered'
+        self.advance_due(t);self.assertFalse(self.api.market_exits);self.assertTrue(t['stop_exit_pending'])
+        self.api.fill('BELUSDT','Sell',self.api.ps['BELUSDT']['size'],'9',lid,False)
+        self.settle(t);self.assertTrue(self.e.s['closed'][0]['hard_stop_exit'])
+    def test_trigger_races_timer_submission_reduce_rejected(self):
+        t=self.open();lid=t['stop_link'];q=self.api.ps['BELUSDT']['size']
+        def race(s,side,qty,link):
+            self.api.market_exits.append((s,side,qty,link))
+            self.api.fill(s,side,q,'9',lid,False)
+            raise ApiError(110017,'position already closed')
+        self.api.market_exit=race;self.advance_due(t)
+        self.assertEqual(len(self.api.market_exits),1);self.settle(t)
+        self.assertTrue(self.e.s['closed'][0]['hard_stop_exit']);self.assertFalse(self.e.s['closed'][0]['time_exit'])
+        self.assertEqual(len(self.api.market_exits),1)
+    def test_partial_market_remainder_reconciled_with_protection_live(self):
+        t=self.open();lid=t['stop_link'];actual=self.api.market_exit
+        def partial(s,side,qty,link):
+            self.api.market_exits.append((s,side,qty,link));self.api.fill(s,side,str(D(qty)/2),'9.9',link,False)
+            self.api.hist[link]['orderStatus']='PartiallyFilledCanceled'
+            return {'orderId':'exchange-'+link}
+        self.api.market_exit=partial;self.advance_due(t);self.assertIn(lid,self.api.os)
+        first=self.api.market_exits[0][3];self.api.market_exit=actual;t['timer_market_at']=time.time()-3
+        self.tick();self.assertEqual(len(self.api.market_exits),2);self.assertNotEqual(first,self.api.market_exits[1][3])
+        self.assertEqual(D(self.api.market_exits[1][2]),D(self.api.market_exits[0][2])/2)
+        self.assertIn(lid,self.api.os);self.settle(t);self.assertTrue(self.e.s['closed'][0]['time_exit'])
+    def test_uncertain_market_no_duplicate_on_restart(self):
+        t=self.open();lid=t['stop_link']
+        def timeout(s,side,qty,link):
+            self.api.market_exits.append((s,side,qty,link));raise TransportError('URLError')
+        self.api.market_exit=timeout;self.advance_due(t);tm=t['timer_market_link'];self.assertEqual(len(self.api.market_exits),1)
+        self.restart();self.tick();self.tick()
+        t=self.e.s['trade']['BELUSDT'];self.assertEqual(t['timer_market_link'],tm)
+        self.assertEqual(len(self.api.market_exits),1);self.assertIn(lid,self.api.os);self.assertNotIn('negative_since',t)
+    def test_restart_and_gap_reset_uncommitted_clock(self):
+        t=self.open();lid=t['stop_link'];self.elapse(40);self.tick(16)
+        self.assertFalse(self.api.market_exits);self.assertEqual(t['negative_since'],self.clock)
+        self.elapse(40);self.restart();t=self.e.s['trade']['BELUSDT']
+        self.assertNotIn('negative_since',t);self.tick();self.elapse(54)
+        self.assertFalse(self.api.market_exits);self.tick();self.assertEqual(len(self.api.market_exits),1);self.assertIn(lid,self.api.os)
+    def test_legacy_position_not_rewritten_after_upgrade(self):
+        self.e.hybrid=False;t=self.open();self.assertFalse(self.e.is_hybrid(t));self.assertEqual(t['timer_seconds'],120)
+        avg=t['avg_link'];self.restart();t=self.e.s['trade']['BELUSDT']
+        self.assertEqual(t['timer_seconds'],120);self.assertEqual(t['avg_link'],avg);self.assertIsNone(t['stop_link']);self.assertFalse(self.e.is_hybrid(t))
+        self.tick() # boot readiness must reconcile the saved V11.1 cycle first
+        t2=self.open('Buy',2,'NEWUSDT');self.assertTrue(self.e.is_hybrid(t2));self.assertEqual(t2['timer_seconds'],55)
+    def test_pause_continues_hybrid_exit(self):
+        t=self.open();self.e.command('/pause');self.advance_due(t)
+        self.assertEqual(len(self.api.market_exits),1);self.assertFalse(self.e.s['enabled'])
+    def test_no_more_exposure_until_stop_confirmed(self):
+        self.e.handle_message(1,time.time(),'🟢 BELUSDT up to 3.5%')
+        self.e.handle_message(2,time.time(),'🟢 NEWUSDT up to 3.5%')
+        self.assertEqual(len(self.api.created),1)
+        self.tick();self.tick();self.e.handle_message(3,time.time(),'🟢 OTHERUSDT up to 3.5%')
+        self.assertEqual(len(self.api.created),2)
+    def test_api_error_does_not_cancel_insurance(self):
+        t=self.open();lid=t['stop_link'];orig=self.api.ticker
+        self.api.ticker=lambda _:(_ for _ in ()).throw(TransportError('URLError'));self.tick()
+        self.assertIn(lid,self.api.os);self.assertNotIn('negative_since',t)
+        self.api.ticker=orig;self.tick();self.assertEqual(t['negative_since'],self.clock)
+
+class CustomLadderMath(unittest.TestCase):
+    def test_matches_exhaustive_both_sides_and_unlimited(self):
+        r=random.Random(112)
+        levels=HYBRID_LEVELS+tuple(D('1.40')+HYBRID_STEP*i for i in range(1,2001))
+        for side in ('Buy','Sell'):
+            q=D('20');fee=D('.00055');tick=D('.0001');cash=-D('200.11') if side=='Buy' else D('199.89')
+            for _ in range(45):
+                bid=D(str(round(r.uniform(9.0,11.0),4)));ask=bid+tick;last=bid
+                answer=hybrid_lock(q,side,cash,fee,tick,bid,ask,last)
+                expected=eligible_lock(q,side,cash,fee,tick,bid,ask,last,levels,HYBRID_GAP,HYBRID_CUSHION)
+                self.assertEqual(answer,expected,(side,bid,ask))
+        self.assertGreater(hybrid_lock(D('20'),'Buy',D('-200.11'),fee,tick,D('1000'),D('1000.01'),D('1000')),D('10000'))

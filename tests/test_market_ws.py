@@ -73,7 +73,7 @@ class FeedTests(unittest.TestCase):
 class AccelerationTests(unittest.TestCase):
     def setUp(self):
         self.d=tempfile.TemporaryDirectory();self.store=Store(self.d.name,'demo')
-        self.api=Fake();self.notes=[];self.e=Engine(self.api,self.store,self.notes.append)
+        self.api=Fake();self.notes=[];self.e=Engine(self.api,self.store,self.notes.append,hybrid=False)
         self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
         self.e.handle_message(1,time.time(),'🟢 TESTUSDT up to 3.5%')
         self.e.tick();self.e.tick()

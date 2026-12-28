@@ -10,7 +10,7 @@ from test_engine import Fake
 class NegativeTimerTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.store=Store(self.tmp.name,'demo')
-        self.api=Fake();self.notes=[];self.e=Engine(self.api,self.store,self.notes.append)
+        self.api=Fake();self.notes=[];self.e=Engine(self.api,self.store,self.notes.append,hybrid=False)
         self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
         self.clock=1000.0;self.p=patch('engine.time.monotonic',side_effect=lambda:self.clock);self.p.start()
     def tearDown(self):
@@ -29,7 +29,7 @@ class NegativeTimerTests(unittest.TestCase):
             step=min(10,seconds);self.tick(step);seconds-=step
     def restart(self):
         self.store.save();self.store.close();self.store=Store(self.tmp.name,'demo')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,hybrid=False);self.e.boot();self.e.set_live(True)
     def settle(self,t):
         self.tick();self.tick();t['settle_since']=time.time()-10;self.tick()
     def test_continuous_negative_closes_after_120_not_before_and_logs(self):
