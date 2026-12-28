@@ -69,16 +69,20 @@ class Bybit:
         return [p for p in self.pages('/v5/position/list',{'category':'linear','settleCoin':'USDT','limit':200}) if dec(p.get('size'))>0]
     def orders(self):
         return self.pages('/v5/order/realtime',{'category':'linear','settleCoin':'USDT','openOnly':0,'limit':50})
-    def order(self,symbol,link):
-        par={'category':'linear','symbol':symbol,'orderLinkId':link}
+    def lookup_order(self,symbol,selector,key,expected):
+        par={'category':'linear','symbol':symbol,**selector}
         for path,query in [('/v5/order/realtime',par),('/v5/order/history',par),
                            ('/v5/order/history',{**par,'orderStatus':'Cancelled,Rejected,Deactivated'})]:
             # Bybit history excludes these unfilled terminal states by default.
-            # Exact-link filtering avoids mistaking an unrelated order for ours.
-            r=self.call(path,query).get('list',[])
-            row=next((o for o in r if o.get('symbol')==symbol and o.get('orderLinkId')==link),None)
+            r=self.call(path,query).get('list')
+            if not isinstance(r,list):raise TransportError('missing or invalid order list')
+            row=next((o for o in r if o.get('symbol')==symbol and o.get(key)==expected),None)
             if row:return row
         return None
+    def order(self,symbol,link):
+        return self.lookup_order(symbol,{'orderLinkId':link},'orderLinkId',link)
+    def order_by_id(self,symbol,oid):
+        return self.lookup_order(symbol,{'orderId':oid},'orderId',oid)
     def instrument(self,s):
         a=self.call('/v5/market/instruments-info',{'category':'linear','symbol':s}).get('list',[])
         return a[0] if a else None

@@ -12,7 +12,7 @@ class RecoveryTests(unittest.TestCase):
         self.d=tempfile.TemporaryDirectory()
         self.store=Store(self.d.name,'demo')
         self.api=Fake();self.notes=[]
-        self.e=Engine(self.api,self.store,self.notes.append)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False)
         self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
     def tearDown(self):
         self.store.close();self.d.cleanup()
@@ -28,7 +28,7 @@ class RecoveryTests(unittest.TestCase):
     def restart(self):
         self.store.save();self.store.close()
         self.store=Store(self.d.name,'demo')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
     def test_screenshot_error_then_two_fresh_checks(self):
         t=self.open();link=t['stop_link'];original=self.api.ticker
         self.api.ticker=lambda _: (_ for _ in ()).throw(TransportError('URLError'))
@@ -43,9 +43,9 @@ class RecoveryTests(unittest.TestCase):
         self.pass_tick();self.assertTrue(self.e.s['enabled']);self.assertIsNone(self.e.s['recovery'])
         self.assertEqual(len(self.notices()),2);self.assertIn('Входы разрешены',self.notices()[1])
         self.assertEqual(t['stop_link'],link);self.assertIn(link,self.api.os)
-        self.api.quote['turnover24h']='999999'
+        self.api.quote['turnover24h']='749999'
         self.signal(3,'LOWUSDT');self.assertNotIn('LOWUSDT',self.api.ps)
-        self.api.quote['turnover24h']='1000000'
+        self.api.quote['turnover24h']='750000'
         self.signal(4,'NEWERUSDT');self.assertIn('NEWERUSDT',self.api.ps)
     def test_no_positions_api_recovers(self):
         original=self.api.positions

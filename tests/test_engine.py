@@ -13,6 +13,7 @@ class Fake:
     def positions(self):return list(self.ps.values())
     def orders(self):return list(self.os.values())
     def order(self,s,l):return self.os.get(l,self.hist.get(l))
+    def order_by_id(self,s,oid):return next((o for o in list(self.os.values())+list(self.hist.values()) if o.get("symbol")==s and o.get("orderId")==oid),None)
     def instrument(self,s):return {'status':'Trading','contractType':'LinearPerpetual','settleCoin':'USDT','priceFilter':{'tickSize':'.001'},'lotSizeFilter':{'qtyStep':'.001','minOrderQty':'.001','minNotionalValue':'5','maxMktOrderQty':'10000','maxOrderQty':'10000'}}
     def ticker(self,s):return self.quote
     def leverage(self,s):pass
@@ -55,11 +56,12 @@ class Fake:
     def amend(self,s,link,qty,price):
         self.os[link].update(qty=qty,leavesQty=qty,price=price)
     def executions(self,s,start,end):return [x for x in self.ex if x['symbol']==s and int(x['execTime'])>=start and int(x['execTime'])<=end]
+    def executions_for_order(self,s,oid,start,end):return [x for x in self.executions(s,start,end) if x.get("orderId")==oid]
     def funding(self,start,end):return self.fund
 class EngineTest(unittest.TestCase):
     def setUp(self):
         self.d=tempfile.TemporaryDirectory();self.store=Store(self.d.name,'demo-key');self.api=Fake();self.notes=[]
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         self.e.s['enabled']=True
     def tearDown(self):self.store.close();self.d.cleanup()
     def signal(self,n,sym='AUSDT',side='Buy',dots=1,ago=0,warm=False,pct=None):
@@ -73,7 +75,7 @@ class EngineTest(unittest.TestCase):
     def test_repeat_prevents_trade(self):
         self.signal(1,dots=3);self.signal(2);self.assertEqual(len(self.api.created),0)
     def test_cooldown_after_6(self):
-        self.signal(1,ago=361,warm=True)
+        self.signal(1,ago=181,warm=True)
         self.signal(2)
         self.assertEqual(len(self.api.created),1)
     def test_active_cap(self):
@@ -132,7 +134,7 @@ class EngineTest(unittest.TestCase):
     def test_volume_restart(self):
         self.signal(1);self.e.tick();self.store.close()
         self.store=Store(self.d.name,'demo-key')
-        e=Engine(self.api,self.store,self.notes.append);e.boot();e.set_live(True);e.tick()
+        e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);e.boot();e.set_live(True);e.tick()
         self.assertEqual(len(self.api.ps),1)
         self.assertEqual(len([o for o in self.api.created if o[4] is None]),1)
     def test_portfolio_rejected(self):
@@ -147,7 +149,7 @@ class EngineTest(unittest.TestCase):
         self.signal(1,dots=3);self.signal(2);self.signal(3,'BUSDT',ago=60)
         msg=self.e.command('/signals')
         self.assertIn('Не один или два кружка: 1',msg)
-        self.assertIn('Пауза по тикеру <6 мин: 1',msg)
+        self.assertIn('Пауза по тикеру <3 мин: 1',msg)
         self.assertIn('Устаревший сигнал: 1',msg)
         self.assertEqual(self.e.s['skipped'],3)
     def test_fee_warning_quiet(self):
@@ -165,7 +167,7 @@ class EngineTest(unittest.TestCase):
     def test_existing_volume_skip_migration(self):
         self.e.s['skipped']=4;self.e.s.pop('skip_reasons');self.e.s.pop('recent_skips')
         self.store.save()
-        e=Engine(self.api,self.store,self.notes.append)
+        e=Engine(self.api,self.store,self.notes.append,new_time_stop=False)
         self.assertEqual(e.s['skip_reasons']['До обновления v3'],4)
         self.assertEqual(e.s['recent_skips'],[])
     def test_manual_flat_cancels_add_and_counts_actual_pnl(self):
@@ -218,7 +220,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),0)
         self.assertEqual(len([n for n in self.e.s['technical_events'] if 'вход не подтверждён' in n['message']]),1)
         self.store.close();self.store=Store(self.d.name,'demo-key')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.tick()
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.tick()
         self.assertEqual(len([n for n in self.notes if 'вход не подтверждён' in n]),0)
         self.assertEqual(len([n for n in self.e.s['technical_events'] if 'вход не подтверждён' in n['message']]),1)
         self.assertIn('AUSDT',self.e.s['trade']);self.assertFalse(self.e.s['enabled'])
@@ -254,8 +256,8 @@ class EngineTest(unittest.TestCase):
         self.e.tick()
         self.assertIn('AUSDT',self.e.s['trade'])
         self.assertFalse(self.e.s['unreconciled_closed'])
-    def test_cooldown_reject_just_under_6(self):
-        self.signal(1,ago=359,warm=True);self.signal(2)
+    def test_cooldown_reject_just_under_3(self):
+        self.signal(1,ago=179,warm=True);self.signal(2)
         self.assertFalse(self.api.created)
     def test_cooldown_label_and_historical_counts(self):
         self.e.s['skip_reasons']['Пауза по тикеру <15 мин']=136
@@ -267,23 +269,23 @@ class EngineTest(unittest.TestCase):
         self.assertIn('Пауза по тикеру <7 мин: 12',msg)
         self.assertIn('Спред >0,15%: 12',msg)
         self.assertIn('Фильтр спреда выключен',msg)
-        self.assertIn('Пауза по тикеру <6 мин: 1',msg)
-        self.assertIn('≥6 мин',msg)
-        self.assertIn('6 минут',self.e.command('/trade'))
+        self.assertIn('Пауза по тикеру <3 мин: 1',msg)
+        self.assertIn('≥3 мин',msg)
+        self.assertIn('3 минут',self.e.command('/trade'))
     def test_turnover_exact_minimum_allowed(self):
-        self.api.quote['turnover24h']='1000000'
+        self.api.quote['turnover24h']='750000'
         self.signal(1)
         self.assertEqual(len(self.api.created),1)
-        self.assertIn('Оборот 24ч ≥1 млн',self.e.command('/signals'))
+        self.assertIn('Оборот 24ч ≥750 тыс.',self.e.command('/signals'))
     def test_turnover_just_below_minimum_rejected(self):
-        self.api.quote['turnover24h']='999999.9999'
+        self.api.quote['turnover24h']='749999.9999'
         self.api.leverage=lambda s:self.fail('must not set leverage for rejected entry')
         with self.assertLogs('impulse',level='INFO') as logs:self.signal(1)
         self.assertEqual(len(self.api.created),0)
         self.assertFalse(self.e.s['trade']);self.assertFalse(self.e.s['retry_pending'])
         self.assertFalse(self.notes)
-        self.assertIn('Оборот 24ч <1 млн USDT: 1',self.e.command('/signals'))
-        self.assertTrue(any('Оборот 24ч <1 млн USDT' in l for l in logs.output))
+        self.assertIn('Оборот 24ч <750 тыс. USDT: 1',self.e.command('/signals'))
+        self.assertTrue(any('Оборот 24ч <750 тыс. USDT' in l for l in logs.output))
     def test_turnover_missing_malformed_nonfinite_rejected(self):
         for i,value in enumerate((None,'','abc','NaN','Infinity','-1',True),1):
             self.api.quote['turnover24h']=value
@@ -309,7 +311,7 @@ class EngineTest(unittest.TestCase):
         self.assertIn(old,self.api.os)
         self.assertIn(avg,self.api.os)
         self.assertTrue(self.e.s['enabled'])
-        self.assertEqual(self.e.s['skip_reasons'].get('Оборот 24ч <1 млн USDT',0),0)
+        self.assertEqual(self.e.s['skip_reasons'].get('Оборот 24ч <750 тыс. USDT',0),0)
     def test_spread_new_band_admitted(self):
         # 0.18% spread (midpoint 100), previously rejected by 0.15% threshold.
         self.api.ticker=lambda s:dict(turnover24h='2000000',bid1Price='99.91',ask1Price='100.09')
@@ -325,12 +327,12 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len(self.api.created),1)
         self.assertNotIn('Спред >0,20%: 1',self.e.command('/signals'))
     def test_double_and_single_share_pool(self):
-        self.signal(1,'AUSDT',dots=2);self.signal(2,'BUSDT',dots=2)
-        self.assertEqual(self.e.double_slots(),1)
+        self.signal(1,'AUSDT',dots=2);self.signal(2,'BUSDT',dots=2);self.signal(3,'CUSDT',dots=2)
+        self.assertEqual(self.e.double_slots(),2)
         self.assertIn('Занят лимит двойных сигналов',self.e.command('/signals'))
-        for n in range(3,9):self.signal(n,f'S{n}USDT')
+        for n in range(4,10):self.signal(n,f'S{n}USDT')
         self.assertEqual(len(self.e.s['trade']),7);self.assertEqual(len(self.api.created),7)
-        self.signal(9,'XUSDT');self.assertEqual(len(self.api.created),7)
+        self.signal(10,'XUSDT');self.assertEqual(len(self.api.created),7)
     def test_no_reserved_slot(self):
         for n in range(1,8):self.signal(n,f'S{n}USDT')
         self.signal(8,'DOUBLEUSDT',dots=2)
@@ -344,34 +346,36 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.e.s['trade']['CUSDT']['circles'],2)
         self.assertEqual(self.api.created[0][1],'Sell')
     def test_double_shared_pause(self):
-        self.signal(1,'AUSDT',ago=359,warm=True)
+        self.signal(1,'AUSDT',ago=179,warm=True)
         self.signal(2,'AUSDT',dots=2)
         self.assertEqual(len(self.api.created),0)
-        self.signal(3,'BUSDT',dots=3,ago=359,warm=True)
+        self.signal(3,'BUSDT',dots=3,ago=179,warm=True)
         self.signal(4,'BUSDT',dots=2)
         self.assertEqual(len(self.api.created),0)
-        self.signal(5,'CUSDT',dots=1,ago=361,warm=True)
+        self.signal(5,'CUSDT',dots=1,ago=181,warm=True)
         self.signal(6,'CUSDT',dots=2)
         self.assertEqual(len(self.api.created),1)
     def test_double_persist_and_release(self):
         self.signal(1,'AUSDT',dots=2);self.e.tick();self.e.tick()
         t=self.e.s['trade']['AUSDT']; self.store.close()
         self.store=Store(self.d.name,'demo-key')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         t=self.e.s['trade']['AUSDT']
         self.signal(2,'BUSDT',dots=2)
-        self.assertNotIn('BUSDT',self.e.s['trade'])
+        self.assertIn('BUSDT',self.e.s['trade'])
+        self.signal(3,'DUSDT',dots=2)
+        self.assertNotIn('DUSDT',self.e.s['trade'])
         q=self.api.ps['AUSDT']['size'];self.api.fill('AUSDT','Sell',q,'10.10','manual',False)
         self.e.tick();self.e.tick();t['settle_since']=time.time()-9;self.e.tick()
-        self.assertEqual(self.e.double_slots(),0)
+        self.assertEqual(self.e.double_slots(),1)
         self.assertEqual(self.e.s['closed'][0]['circles'],2)
         self.assertIn('2 кружка (закрыто): 1',self.e.command('/stats'))
-        self.signal(3,'CUSDT',dots=2);self.assertEqual(self.e.double_slots(),1)
+        self.signal(4,'CUSDT',dots=2);self.assertEqual(self.e.double_slots(),2)
     def test_legacy_trade_migration(self):
         self.signal(1,'AUSDT');self.e.tick()
         self.e.s['trade']['AUSDT'].pop('circles');self.store.save()
         self.store.close();self.store=Store(self.d.name,'demo-key')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         self.signal(2,'BUSDT',dots=2)
         self.assertEqual(self.e.double_slots(),1)
         self.assertIn('AUSDT',self.e.s['trade'])
@@ -421,7 +425,7 @@ class EngineTest(unittest.TestCase):
         link=t['stop_link'];self.e.command('/pause')
         self.assertIn(link,self.api.os)
         self.store.close();self.store=Store(self.d.name,'demo-key')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.tick()
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.tick()
         self.assertEqual(self.e.s['trade']['AUSDT']['stop_link'],link);self.assertEqual(len(self.api.stop_created),1)
     def test_stop_fill_cancels_tp_and_records_result(self):
         t=self.opened();self.set_price('10.054','10.055');self.e.tick();self.e.tick()
@@ -483,7 +487,7 @@ class EngineTest(unittest.TestCase):
         self.store.save()
         if price is not None:self.set_price(price,str(D(price)+D('.001')))
         self.store.close();self.store=Store(self.d.name,'demo-key')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         return self.e.s['trade']['AUSDT']
     def test_v9_legacy_open_loss_migration_no_spurious_close(self):
         t=self.emulate_existing_v8(price='8.50')
@@ -566,7 +570,7 @@ class EngineTest(unittest.TestCase):
         t['strategy_version']=8;t['confirmed_floor']='0';t.pop('risk_version',None);t.pop('v9_stop_confirmed',None);t.pop('loss_floor',None)
         self.e.s['engine_version']=8;self.store.save()
         self.store.close();self.store=Store(self.d.name,'demo-key')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         self.set_price('9.00','9.001');self.e.tick();self.e.tick()
         t=self.e.s['trade']['AUSDT'];order=self.api.os[t['stop_link']]
         self.assertEqual(D(order['qty']),q)

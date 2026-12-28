@@ -10,7 +10,7 @@ from test_engine import Fake
 class V10Tests(unittest.TestCase):
     def setUp(self):
         self.d=tempfile.TemporaryDirectory();self.store=Store(self.d.name,'demo-v10');self.api=Fake();self.notes=[]
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
     def tearDown(self):
         self.store.close();self.d.cleanup()
     def signal(self,n,sym='AUSDT',side='Buy',dots=1,age=0):
@@ -35,11 +35,11 @@ class V10Tests(unittest.TestCase):
     def test_retry_rechecks_turnover_and_does_not_allow_third(self):
         self.zero()
         self.api.create=self.original
-        self.api.quote['turnover24h']='999999'
+        self.api.quote['turnover24h']='749999'
         self.signal(2)
         self.assertEqual(len(self.api.created),1)
         self.assertFalse(self.e.s['retry_pending'])
-        self.assertEqual(self.e.s['skip_reasons']['Оборот 24ч <1 млн USDT'],1)
+        self.assertEqual(self.e.s['skip_reasons']['Оборот 24ч <750 тыс. USDT'],1)
         self.api.quote['turnover24h']='2000000'
         self.signal(3)
         self.assertEqual(len(self.api.created),1)
@@ -75,7 +75,7 @@ class V10Tests(unittest.TestCase):
         self.assertEqual(len(self.api.created),1)
     def test_retry_after_restart_not_allowed(self):
         self.zero();self.store.close();self.store=Store(self.d.name,'demo-v10')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         self.signal(2);self.assertEqual(len(self.api.created),1);self.assertFalse(self.e.s['retry_pending'])
     def test_retry_after_pause_not_allowed(self):
         self.zero();self.e.command('/pause');self.e.command('/trade')
@@ -124,7 +124,7 @@ class V10Tests(unittest.TestCase):
         self.e.s['engine_version']=9;self.e.tick();self.e.tick();tp=t['tp_links'][-1];old=self.api.os[tp]['price']
         self.set_quote_for_net(t,'.68');self.e.tick();self.e.tick();stop=t['stop_link']
         self.store.save();self.store.close();self.store=Store(self.d.name,'demo-v10')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         t=self.e.s['trade']['AUSDT'];self.set_quote_for_net(t,'1.18');self.e.tick();self.e.tick()
         self.assertEqual(t['strategy_version'],9);self.assertEqual(t['stop_link'],stop);self.assertEqual(D(t['confirmed_floor']),D('.50'))
         self.assertEqual(self.api.os[tp]['price'],old);self.assertFalse(self.e.s['v9_migration_pending'])
@@ -170,8 +170,8 @@ class V10Tests(unittest.TestCase):
         self.assertEqual(sum(x[0]=='AUSDT' for x in self.api.created),1)
         self.assertFalse(self.e.s['retry_pending'])
     def test_retry_cannot_bypass_two_circle_cap(self):
-        self.zero();self.api.create=self.original;self.signal(2,'BUSDT',dots=2)
-        self.signal(3,dots=2);self.assertEqual(sum(x[0]=='AUSDT' for x in self.api.created),1)
+        self.zero();self.api.create=self.original;self.signal(2,'BUSDT',dots=2);self.signal(3,'CUSDT',dots=2)
+        self.signal(4,dots=2);self.assertEqual(sum(x[0]=='AUSDT' for x in self.api.created),1)
     def test_no_retry_for_mismatched_terminal_identity(self):
         self.api.create=self.cancel_entry;self.signal(1)
         t=self.e.s['trade']['AUSDT'];self.api.hist[t['entry']]['symbol']='WRONGUSDT'

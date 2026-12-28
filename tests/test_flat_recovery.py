@@ -9,7 +9,7 @@ from test_engine import Fake
 class FlatRecoveryTest(unittest.TestCase):
     def setUp(self):
         self.d=tempfile.TemporaryDirectory();self.store=Store(self.d.name,'demo-flat')
-        self.api=Fake();self.notes=[];self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
+        self.api=Fake();self.notes=[];self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
     def tearDown(self):
         self.store.close();self.d.cleanup()
     @patch('engine.NEW_UNCAPPED',False) # historical TP-versus-stop race
@@ -67,7 +67,7 @@ class FlatRecoveryTest(unittest.TestCase):
         t.pop('explicit_reduce_rejects',None);t.pop('reduce_reject_count',None)
         t['stop_intent_at']=time.time()-100;t['settle_since']=time.time()-10
         self.store.save();self.store.close();self.store=Store(self.d.name,'demo-flat')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
         return self.e.s['trade']['IDOLUSDT']
     def test_v10_legacy_phantom_slot_releases_only_after_three_checks(self):
         t=self.legacy_race();base=time.time()

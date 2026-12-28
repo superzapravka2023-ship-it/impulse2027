@@ -9,7 +9,7 @@ class CohortTests(unittest.TestCase):
     def setUp(self):
         self.d=tempfile.TemporaryDirectory();self.store=Store(self.d.name,'demo')
         self.api=Fake();self.notes=[]
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
     def tearDown(self):
         self.store.close();self.d.cleanup()
     def sig(self,i,symbol='OLDUSDT',side='Buy'):
@@ -24,7 +24,7 @@ class CohortTests(unittest.TestCase):
         return t
     def restart(self):
         self.store.save();self.store.close();self.store=Store(self.d.name,'demo')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
     def set_price(self,p):
         self.api.quote.update(bid1Price=str(p),ask1Price=str(D(p)+D('.001')),lastPrice=str(p))
     def assert_floor(self,sym,expected):

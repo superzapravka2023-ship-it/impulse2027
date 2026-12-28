@@ -41,7 +41,7 @@ def command_reply(engine, text):
     result=engine.command(text)
     if text not in ('📊 Статистика','/stats'):return result
     try:
-        series=summarize(engine.s.get('closed',[]),MINSK,unreconciled=len(engine.s.get('unreconciled_closed',[])))
+        series=summarize(engine.session_closed(),MINSK,unreconciled=len(engine.session_unreconciled()))
         return StatisticsReply(result,series)
     except Exception:
         LOG.warning('Statistics chart unavailable: history aggregation failed')
@@ -196,7 +196,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V10.7 Cross (стоп −50, график): ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V11.0 Cross (Time Stop 2 мин непрерывного минуса, активная сверка, график): ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
     next_tick=0

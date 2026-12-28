@@ -11,7 +11,7 @@ class UncappedTests(unittest.TestCase):
         self.api=Fake();self.notes=[];self.start()
         self.e.s['enabled']=True
     def start(self):
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,new_time_stop=False);self.e.boot();self.e.set_live(True)
     def tearDown(self):
         self.store.close();self.d.cleanup()
     def restart(self):

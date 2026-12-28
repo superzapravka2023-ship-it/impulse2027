@@ -48,7 +48,7 @@ class ChartTests(unittest.TestCase):
         self.assertIn('нет сохранённых датированных сделок',caption(summarize([],MINSK,self.now)))
     def test_real_stats_command_returns_original_text_and_chart_no_state_changes(self):
         with tempfile.TemporaryDirectory() as d:
-            store=Store(d,'demo');api=Fake();engine=Engine(api,store,lambda _:None)
+            store=Store(d,'demo');api=Fake();engine=Engine(api,store,lambda _:None,new_time_stop=False)
             try:
                 engine.s['closed']=[dict(pnl='1.50',closed_at=time.time()-100),dict(pnl='-0.25',closed_at=time.time()-500)]
                 store.save();before=copy.deepcopy(engine.s)

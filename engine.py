@@ -18,10 +18,19 @@ class StatusNotice(str):
         obj=super().__new__(cls,text);obj.notice_id=notice_id;return obj
 
 RECOVERY_INTERVAL=10
+TIME_STOP_SECONDS=8*3600 # legacy V10.9
+NEGATIVE_STOP_SECONDS=120
+MAX_NEGATIVE_SAMPLE_GAP=30
 class Engine:
-    def __init__(self,api,store,notify,max_age=12):
+    def __init__(self,api,store,notify,max_age=12,new_time_stop=True,negative_timer=True):
         self.api=api;self.store=store;self.s=store.data;self.notify=notify
         self.max_age=max_age;self.ready=False;self.last_error='';self.live_ok=False
+        self.new_time_stop=new_time_stop
+        self.negative_timer=negative_timer
+        # A restart cannot prove uninterrupted negative PnL while offline.
+        for t in self.s['trade'].values():
+            if self.is_negative_timer(t):self.clear_negative_clock(t)
+        self.timer_boot_pending=any(t.get('timer_only') for t in self.s['trade'].values())
         self.funding_at=0;self.last_sync=0;self.last_positions=[];self.last_orders=[]
         self.last_warn={}
         self.s.setdefault('recovery',None)
@@ -55,6 +64,7 @@ class Engine:
         # Persist intent before API calls. Never claim confirmation until a
         # subsequent exchange snapshot confirms the actual trigger and size.
         for t in self.s['trade'].values():
+            if t.get('timer_only'):continue # V10.9: never install a legacy negative stop on timer cycles
             old=cycle_loss_floor(t)
             if old!=NEW_LOSS_FLOOR or 'loss_floor' not in t:
                 t['loss_migration_from']=fmt(old)
@@ -72,7 +82,7 @@ class Engine:
         # Only confirmed trade events are unsolicited Telegram messages.
         # All operational events remain visible in the Railway log.
         LOG.info('%s',msg)
-        if kind not in ('entry','take','stop'):
+        if kind not in ('entry','take','stop','time_exit'):
             self.s['technical_events'].append(dict(time=time.time(),message=str(msg)[:350]))
             self.s['technical_events']=self.s['technical_events'][-20:]
             self.save()
@@ -164,8 +174,12 @@ class Engine:
             serial=self.fault_serial
             self.sync_exec(t,force=True)
             if serial!=self.fault_serial:return False
-            actual,cash,_,_=ledger(t['executions'].values(),t['funding'].values())
-            if actual!=(q if t['side']=='Buy' else -q):return False
+            expected=q if t['side']=='Buy' else -q
+            if ledger(t['executions'].values())[0]!=expected or t.get('unmapped_exec'):
+                self.recover_orders(t,flat=False,force=True)
+            if serial!=self.fault_serial or t.get('unmapped_exec'):return False
+            actual,cash,_,_=ledger(self.flat_executions(t),t['funding'].values())
+            if actual!=expected:return False
             orders={o['orderLinkId']:o for o in self.last_orders if o.get('symbol')==sym}
             if t.get('ladder_unbounded') and t.get('tp_links'):return False
             if t['entry'] in orders:return False
@@ -178,9 +192,20 @@ class Engine:
                 order=self.api.order(sym,link)
                 if not order or order.get('symbol')!=sym or order.get('orderLinkId')!=link or order.get('orderStatus') not in TERMINAL:return False
             link=t.get('stop_link');o=orders.get(link)
-            hard_floor=cycle_loss_floor(t)
-            floor=max(hard_floor,dec(t.get('confirmed_floor')) if t.get('v9_stop_confirmed') else hard_floor)
-            if floor==ZERO:floor=hard_floor
+            if t.get('timer_only'):
+                if self.timer_due(t) or (not self.is_negative_timer(t) and self.timer_deadline(t) is None):return False
+                if self.is_negative_timer(t) and dec(t.get('floor_goal'))<=ZERO and not self.negative_observed(t):return False
+                if dec(t.get('floor_goal'))<=ZERO and dec(t.get('confirmed_floor'))<=ZERO:
+                    if link or t.get('stop_links') or t.get('stop_state')!='timer':return False
+                    if any(lid!=t.get('avg_link') for lid in orders):return False
+                    continue
+                # Positive ladder is a real exchange stop, even in timer cohort.
+                floor=dec(t.get('confirmed_floor'))
+                if floor<=ZERO:return False
+            else:
+                hard_floor=cycle_loss_floor(t)
+                floor=max(hard_floor,dec(t.get('confirmed_floor')) if t.get('v9_stop_confirmed') else hard_floor)
+                if floor==ZERO:floor=hard_floor
             price=protection_price(q,t['side'],cash,dec(t.get('taker','.00055')),dec(t['tick']),floor)
             if price<=0 and t['side']=='Buy' and cash>=floor:continue
             if not (o and o.get('orderStatus')=='Untriggered'
@@ -234,7 +259,7 @@ class Engine:
         # Must use a dedicated demo UTA, one-way mode, no manual positions/orders.
         if not self.refresh():
             raise RuntimeError(self.last_error or 'Не удалось сверить аккаунт')
-        self.ready=not bool(self.s.get('recovery'))
+        self.ready=not bool(self.s.get('recovery')) and not self.timer_boot_pending
         if self.ready:self.last_error=''
         self.save()
     def refresh(self):
@@ -245,6 +270,11 @@ class Engine:
         if any(x['symbol'] not in known or int(x.get('positionIdx',0))!=0 for x in p):
             self.stop('Обнаружена сторонняя или hedge-позиция. Бот не будет ею управлять.')
             return False
+        for row in o:
+            t=self.s['trade'].get(row.get('symbol'))
+            if t and not row.get('orderLinkId') and row.get('orderId'):
+                lid=t.get('order_ids',{}).get(row['orderId'])
+                if lid in t['links']:row['orderLinkId']=lid
         if any(not self.owned_order(x) for x in o):
             self.stop('Обнаружен сторонний ордер. Используйте выделенный DEMO-аккаунт.')
             return False
@@ -344,7 +374,7 @@ class Engine:
         if len(self.s['trade'])>=MAX_POSITIONS:
             self.skip('Заняты все 7 слотов',sig);return
         if sig.circles==2 and self.double_slots()>=MAX_DOUBLE_POSITIONS:
-            self.skip('Занят лимит двойных сигналов (1 слот)',sig);return
+            self.skip('Занят лимит двойных сигналов (2 слота)',sig);return
         if not self.refresh():
             self.skip('Сверка аккаунта не пройдена',sig);return
         if len(self.last_positions)>=MAX_POSITIONS:
@@ -379,7 +409,7 @@ class Engine:
         if not turnover.is_finite() or turnover<ZERO:
             self.skip('Нет корректного оборота 24ч',sig);return
         if turnover<MIN_TURNOVER_24H:
-            self.skip('Оборот 24ч <1 млн USDT',sig,f'{str(turnover)[:60]} USDT');return
+            self.skip('Оборот 24ч <750 тыс. USDT',sig,f'{str(turnover)[:60]} USDT');return
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
         p=ask if sig.side=='Buy' else bid
@@ -397,6 +427,10 @@ class Engine:
              tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
              target=None,manual_warning=False,strategy_version=10,risk_version=10,ladder_unbounded=NEW_UNCAPPED,loss_floor=fmt(NEW_LOSS_FLOOR),risk_ready=False,signal_epoch=sig.epoch,is_retry=retry is not None,taker=str(max(taker,D('.00055'))),
              stop_links=[],stop_seq=0,stop_link=None,floor_goal='0',confirmed_floor='0',stop_state='none')
+        if self.new_time_stop:
+            t['timer_only']=True;t['timer_exit_links']=[];t['timer_seconds']=TIME_STOP_SECONDS
+            if self.negative_timer:
+                t['timer_mode']='negative_continuous';t['timer_seconds']=NEGATIVE_STOP_SECONDS
         if retry is not None:
             t['retry_of']=retry['message_id'];self.s['retry_counts']['attempts']+=1
             LOG.info('ENTRY RETRY %s (msg %s, previous %s)',sig.symbol,sig.message_id,retry['message_id'])
@@ -436,12 +470,23 @@ class Engine:
             if not link and e.get('orderId') in ids:
                 link=ids[e['orderId']];e['orderLinkId']=link
             if link in t['links'] or e.get('execType') in LIQUIDATION:
+                t.get('unmapped_exec',{}).pop(e['execId'],None)
                 t['executions'][e['execId']]=e
+            elif not link and e.get('orderId') and not flat:
+                # DEMO can deliver executions without orderLinkId. Preserve
+                # the record, freeze entries, and recover by exact exchange
+                # ID before deciding whether it was owned. Never count it
+                # as an owned fill or proceed with stop math while unresolved.
+                pending=t.setdefault('unmapped_exec',{})
+                if e['execId'] not in pending:
+                    pending[e['execId']]=e
+                    self.trade_stop(t,f"{t['symbol']}: исполнение без orderLinkId; сверка по ID биржи.",True)
             else:
                 # A manually closed flat position is normal. Never treat an
                 # unrelated same-side entry as ours; keep the safety stop.
                 if not flat or e.get('side')==t['side']:
                     self.trade_stop(t,f"{t['symbol']}: обнаружено ручное исполнение; проверьте позицию.",False)
+                t.get('unmapped_exec',{}).pop(e['execId'],None)
                 t['executions'][e['execId']]=e
     def sync_exec(self,t,force=False,flat=False,backfill=False):
         now=int(time.time()*1000)
@@ -449,39 +494,73 @@ class Engine:
         since=t['entered_ms'] if backfill else max(t['entered_ms'],t['exec_until']-120000)
         self.collect_exec(t,self.api.executions(t['symbol'],since,now),flat)
         t['exec_until']=now;self.save()
-    def recover_orders(self,t):
-        # Recover all known order IDs and replay the whole cycle, not merely
-        # the last two minutes; late history otherwise leaves a slot forever.
-        if time.time()-t.get('recovery_at',0)<10:return
-        t['recovery_at']=time.time()
+    def recover_orders(self,t,flat=True,force=False):
+        # V10.8: recover active cycles too, including those created after V9.
+        # A delayed/missing execution otherwise falls outside the rolling
+        # two-minute window and can leave an open position unprotected forever.
+        if not force and time.time()-t.get('recovery_at',0)<10:return False
+        t['recovery_at']=time.time();self.save()
         ids=t.setdefault('order_ids',{})
+        snapshots=t.setdefault('order_snapshots',{})
         for link in t['links']:
             order=self.api.order(t['symbol'],link)
+            if not order:
+                # The exchange can omit orderLinkId from history as well.
+                # Only an ID already bound to this exact owned intent may
+                # be queried and normalized; never guess from symbol/price.
+                for saved_id,saved_link in list(ids.items()):
+                    if saved_link!=link:continue
+                    row=self.api.order_by_id(t['symbol'],saved_id)
+                    if (row and row.get('symbol')==t['symbol'] and row.get('orderId')==saved_id
+                            and row.get('orderLinkId') in ('',None,link)):
+                        order={**row,'orderLinkId':link};break
             if not order or order.get('orderLinkId')!=link or order.get('symbol')!=t['symbol']:continue
             oid=order.get('orderId')
-            if oid:ids[oid]=link
-            t.setdefault('order_snapshots',{})[link]=order
-        self.sync_exec(t,force=True,flat=True,backfill=True)
-        for oid,link in ids.items():
+            if oid:
+                if oid in ids and ids[oid]!=link:
+                    self.trade_stop(t,f"{t['symbol']}: конфликт ID ордера в истории.",False);return False
+                ids[oid]=link
+            snapshots[link]=order
+        # Rebind previously saved executions if the exchange omitted the link.
+        for e in t['executions'].values():
+            if not e.get('orderLinkId') and e.get('orderId') in ids:
+                e['orderLinkId']=ids[e['orderId']]
+        self.collect_exec(t,list(t.get('unmapped_exec',{}).values()),flat=flat)
+        self.sync_exec(t,force=True,flat=flat,backfill=True)
+        for oid,link in list(ids.items()):
             if link not in t['links']:continue
             rows=self.api.executions_for_order(t['symbol'],oid,t['entered_ms'],int(time.time()*1000))
-            self.collect_exec(t,rows,flat=True)
+            self.collect_exec(t,rows,flat=flat)
         self.save()
+        return True
     def flat_executions(self,t):
+        # Exact terminal cumulative quantities/value/fees can fill a gap in
+        # the execution endpoint, including partial sets of executions. These
+        # rows are ephemeral; later individual fills replace the aggregate.
         ex=list(t['executions'].values())
-        # A terminal order can prove the complete cumulative execution even
-        # when the execution endpoint has not supplied individual fills.
-        # Use only exchange-provided quantity, value and fee, never estimates.
-        # Keep these aggregate rows ephemeral so delayed fills cannot double count.
-        for link in (t['entry'],t.get('avg_link')):
-            if not link or any(e.get('orderLinkId')==link for e in ex):continue
+        for link in t['links']:
             o=t.get('order_snapshots',{}).get(link,{})
-            if o.get('orderStatus') not in TERMINAL or o.get('side')!=t['side']:continue
+            if (o.get('symbol')!=t['symbol'] or o.get('orderLinkId')!=link
+                or o.get('orderStatus') not in TERMINAL):continue
+            expected_side=t['side'] if link in (t['entry'],t.get('avg_link')) else ('Sell' if t['side']=='Buy' else 'Buy')
+            if o.get('side')!=expected_side:continue
             q=dec(o.get('cumExecQty'));value=dec(o.get('cumExecValue'))
             detail=o.get('cumFeeDetail')
             fee=detail.get('USDT') if isinstance(detail,dict) and set(detail)=={'USDT'} else (o.get('cumExecFee') if not detail else None)
             if q<=0 or value<=0 or fee in ('',None):continue
-            ex.append(dict(symbol=t['symbol'],side=t['side'],execQty=fmt(q),execPrice=fmt(value/q),execFee=fmt(fee),orderLinkId=link,execType='Trade'))
+            seen=[e for e in ex if e.get('orderLinkId')==link]
+            if any(e.get('side')!=expected_side for e in seen):continue
+            seenq=sum((dec(e.get('execQty')) for e in seen),ZERO)
+            if seenq>=q:continue
+            if sum((dec(e.get('execQty'))*dec(e.get('execPrice')) for e in seen),ZERO)>value:continue
+            # Preserve actual execution time when available; never invent
+            # volume or fee from market quotes or position unrealised PnL.
+            stamps=[int(e['execTime']) for e in seen if e.get('execTime')]
+            if o.get('updatedTime'):stamps.append(int(o['updatedTime']))
+            row=dict(symbol=t['symbol'],side=expected_side,execQty=fmt(q),execPrice=fmt(value/q),
+                     execFee=fmt(fee),orderLinkId=link,execType='Trade')
+            if stamps:row['execTime']=str(max(stamps))
+            ex=[e for e in ex if e.get('orderLinkId')!=link]+[row]
         return ex
     def release_confirmed_flat(self,t):
         # Fallback only for a fully flat symbol with every submitted intent
@@ -587,6 +666,165 @@ class Engine:
         except Exception:
             # Never re-submit an average; a timed-out acceptance could already exist.
             self.warn('avg:'+t['symbol'],f"{t['symbol']}: усреднение не подтверждено; повторный ордер запрещён.")
+    @staticmethod
+    def is_negative_timer(t):
+        return t.get('timer_only') and t.get('timer_mode')=='negative_continuous'
+    @staticmethod
+    def clear_negative_clock(t):
+        for key in ('negative_since','negative_last_seen','negative_net'):
+            t.pop(key,None)
+        # A market submission, even if uncertain/partial, must finish reconciliation.
+        # Only a pre-submission decision is reversible.
+        if t.get('timer_exit_pending') and not t.get('timer_exit_links'):
+            t.pop('timer_exit_pending',None);t.pop('stop_exit_pending',None)
+            t.pop('timer_requested_at',None)
+    def negative_observed(self,t):
+        last=t.get('negative_last_seen')
+        return last is not None and 0<=time.monotonic()-last<=MAX_NEGATIVE_SAMPLE_GAP
+    def observe_negative(self,t,q,cash,quote):
+        # Continuous observed net loss. No timer across an unobserved gap.
+        if not self.is_negative_timer(t) or t.get('timer_exit_links'):return
+        if dec(t.get('floor_goal'))>ZERO or dec(t.get('confirmed_floor'))>ZERO:
+            self.clear_negative_clock(t);return
+        try:
+            b,a,l=(dec(quote.get(k)) for k in ('bid1Price','ask1Price','lastPrice'))
+            if not all(x.is_finite() for x in (b,a,l)) or not (0<b<=a and l>0 and q>0):
+                self.clear_negative_clock(t);return
+            side=t['side'];touch=b if side=='Buy' else a
+            est=exit_net(q,side,cash,touch*(1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP),dec(t.get('taker','.00055')))
+            if not est.is_finite():self.clear_negative_clock(t);return
+        except (InvalidOperation,ValueError,TypeError):
+            self.clear_negative_clock(t);return
+        now=time.monotonic()
+        if not self.negative_observed(t):self.clear_negative_clock(t)
+        if est>=ZERO:self.clear_negative_clock(t)
+        elif 'negative_since' not in t:t['negative_since']=now
+        t['negative_last_seen']=now;t['negative_net']=fmt(est)
+        # The state is persisted at the end of the manage pass and before any side effect.
+        # Restart always discards continuity for unsubmitted exits.
+    def timer_deadline(self,t,entry_fills=None):
+        # Use actual first fill time when complete individual execution
+        # timestamps exist; otherwise the persisted IOC submission time is
+        # a conservative bound. Never extend on average, restart or replay.
+        if not t.get('timer_only'):return None
+        if self.is_negative_timer(t):
+            start=t.get('negative_since')
+            return time.time()+start+NEGATIVE_STOP_SECONDS-time.monotonic() if start is not None and self.negative_observed(t) else None
+        if entry_fills is not None and entry_fills:
+            now=int(time.time()*1000)
+            raw=[e for e in t['executions'].values() if e.get('orderLinkId')==t['entry']]
+            raw_qty=sum((dec(e.get('execQty')) for e in raw),ZERO)
+            known_qty=sum((dec(e.get('execQty')) for e in entry_fills),ZERO)
+            stamps=[int(e['execTime']) for e in raw if e.get('execTime') and t['entered_ms']<=int(e['execTime'])<=now+2000]
+            start=min(stamps) if stamps and len(stamps)==len(raw) and raw_qty==known_qty else t.get('entry_sent_ms',t['entered_ms'])
+            old=t.get('timer_started_ms')
+            if old is None or start<old:
+                t['timer_started_ms']=start;self.save()
+        start=t.get('timer_started_ms')
+        return (start/1000+int(t.get('timer_seconds',TIME_STOP_SECONDS))) if start is not None else None
+    def timer_due(self,t):
+        if self.is_negative_timer(t):
+            return bool(t.get('timer_exit_pending') or
+                (self.negative_observed(t) and t.get('negative_since') is not None
+                 and time.monotonic()-t['negative_since']>=NEGATIVE_STOP_SECONDS
+                 and dec(t.get('floor_goal'))<=ZERO and dec(t.get('confirmed_floor'))<=ZERO))
+        deadline=self.timer_deadline(t)
+        return bool(t.get('timer_exit_pending') or
+                    (deadline is not None and time.time()>=deadline and dec(t.get('floor_goal'))<=ZERO
+                     and dec(t.get('confirmed_floor'))<=ZERO))
+    def timer_order(self,t,lid):
+        # Exact identity lookup; terminal snapshots previously obtained
+        # from Bybit are immutable. Open-order absence is separately checked.
+        sym=t['symbol']
+        row=self.api.order(sym,lid)
+        if row and row.get('symbol')==sym and row.get('orderLinkId')==lid:return row
+        for oid,link in t.get('order_ids',{}).items():
+            if link!=lid:continue
+            row=self.api.order_by_id(sym,oid)
+            if row and row.get('symbol')==sym and row.get('orderId')==oid and row.get('orderLinkId') in ('',None,lid):
+                return {**row,'orderLinkId':lid}
+        row=t.get('order_snapshots',{}).get(lid)
+        if row and row.get('symbol')==sym and row.get('orderLinkId')==lid and row.get('orderStatus') in TERMINAL:return row
+        return None
+    def timer_exit(self,t,q):
+        # This is a software timer, not an exchange-hosted stop. The
+        # persisted intent survives process restarts. Never open exposure.
+        sym=t['symbol'];side=t['side'];opp='Sell' if side=='Buy' else 'Buy'
+        t['risk_ready']=False
+        if not t.get('timer_exit_pending'):
+            t['timer_exit_pending']=True;t['stop_exit_pending']=True
+            t['timer_requested_at']=time.time();self.save()
+            LOG.info('TIME_STOP_DUE %s qty=%s deadline=%s',sym,q,self.timer_deadline(t))
+        positions=self.api.positions();orders=[o for o in self.api.orders() if o.get('symbol')==sym]
+        # Missing link is recognized only via its exact saved exchange ID.
+        for o in orders:
+            if not o.get('orderLinkId') and o.get('orderId'):
+                lid=t.get('order_ids',{}).get(o['orderId'])
+                if lid in t['links']:o['orderLinkId']=lid
+        if any(not self.owned_order(o) for o in orders):
+            self.trade_stop(t,f'{sym}: сторонний ордер при Time Stop; ручная сверка.',False);return
+        pos=next((p for p in positions if p.get('symbol')==sym),None)
+        if not pos or pos.get('side')!=side or int(pos.get('positionIdx',0))!=0 or dec(pos.get('size'))!=q:return
+        open_ids={o['orderLinkId']:o for o in orders}
+        # Cancel only our own exposure-increasing orders, then obtain
+        # explicit terminal evidence. A late average fill can change size.
+        for lid in (t['entry'],t.get('avg_link')):
+            if not lid:continue
+            if lid in open_ids:
+                if time.time()-t.get('timer_cancel_at',0)>=2:
+                    t['timer_cancel_at']=time.time();self.save()
+                    self.cancel(t,lid)
+                return
+            row=self.timer_order(t,lid)
+            if not row or row.get('symbol')!=sym or row.get('orderLinkId')!=lid or row.get('orderStatus') not in TERMINAL:
+                return
+        active=t.get('stop_link')
+        if active:
+            if active not in t.get('timer_exit_links',[]):
+                self.trade_stop(t,f'{sym}: защитная заявка не относится к Time Stop; нужна сверка.',False);return
+            row=open_ids.get(active) or self.timer_order(t,active)
+            if row:
+                if row.get('symbol')!=sym or row.get('orderLinkId')!=active:
+                    self.trade_stop(t,f'{sym}: неверный ID Time Stop.',False);return
+                if row.get('orderStatus') not in TERMINAL:return
+            else:
+                # A definitive reduce-only rejection is not an accepted order;
+                # uncertain transport failures are never blindly retried.
+                reject=t.get('explicit_reduce_rejects',{}).get(active)
+                if not reject or reject.get('code')!=110017 or time.time()-reject['time']<2:return
+            t['stop_link']=None;t['stop_state']='terminal';self.save()
+        if any(lid!=active for lid in open_ids):return
+        # Fresh quantity after terminal checks. Never submit against old
+        # position snapshot or while a new exposure-increasing order exists.
+        positions=self.api.positions();orders=self.api.orders()
+        pos=next((p for p in positions if p.get('symbol')==sym),None)
+        if not pos or pos.get('side')!=side or int(pos.get('positionIdx',0))!=0 or dec(pos.get('size'))!=q or any(o.get('symbol')==sym for o in orders):return
+        if self.is_negative_timer(t) and not t.get('timer_exit_links'):
+            # Re-check executable net PnL immediately before committing the
+            # first exit, after cancelling the add and verifying fresh size.
+            actual,cash,_,_=ledger(self.flat_executions(t),t['funding'].values())
+            if actual!=(q if side=='Buy' else -q):return
+            self.observe_negative(t,q,cash,self.api.ticker(sym))
+            if not self.timer_due(t):
+                self.save();return
+        if time.time()-t.get('stop_market_at',0)<2:return
+        if t.get('stop_market_attempts',0)>=3:
+            self.trade_stop(t,f'{sym}: остаток Time Stop после трёх подтверждённых попыток; ручная сверка.',False);return
+        t['stop_seq']=t.get('stop_seq',0)+1;link=t['base']+'s'+str(t['stop_seq'])
+        t.setdefault('stop_links',[]).append(link);t.setdefault('timer_exit_links',[]).append(link);t['links'].append(link)
+        t['stop_link']=link;t['stop_state']='market';t['stop_intent_at']=time.time()
+        t['stop_market_at']=time.time();t['stop_market_attempts']=t.get('stop_market_attempts',0)+1
+        self.save()
+        try:
+            res=self.api.market_exit(sym,opp,fmt(q),link)
+            if res.get('orderId'):t.setdefault('order_ids',{})[res['orderId']]=link
+            self.save()
+        except ApiError as e:
+            if e.code==110017:
+                t.setdefault('explicit_reduce_rejects',{})[link]=dict(code=e.code,time=time.time());self.save()
+            self.trade_stop(t,f'{sym}: Time Stop не подтверждён ({e.code}); сверка по ID.',e.code not in (10003,10004,10005,10007,10008,10009,10010,10024,10027,10028))
+        except Exception as e:
+            self.trade_stop(t,f'{sym}: Time Stop не подтверждён; сверка по ID. {type(e).__name__}',not isinstance(e,TransportError) or e.retryable)
     def profit_protection(self,t,q,cash,quote,orders):
         # One persisted conditional order per cycle. Never cancel a working stop
         # just to replace it: amend it in place. A market fallback is permitted
@@ -607,10 +845,21 @@ class Engine:
         # Never downgrade a positive stage already confirmed by a previous V8.
         goal=max(goal,dec(t.get('confirmed_floor')),ZERO)
         if goal>dec(t.get('floor_goal')):
-            t['floor_goal']=fmt(goal);self.save()
-        hard_floor=cycle_loss_floor(t)
+            t['floor_goal']=fmt(goal)
+            if self.is_negative_timer(t):self.clear_negative_clock(t)
+            self.save()
+        if t.get('timer_only') and goal<=ZERO:
+            if t.get('stop_link') or t.get('stop_links') or t.get('stop_exit_pending'):
+                self.trade_stop(t,f'{sym}: неожиданный защитный ордер до первой ступени Time Stop.',False);return True
+            # Intentionally no negative exchange stop. Readiness means the
+            # timer and owned exposure are reconciled, NOT loss protection.
+            if self.is_negative_timer(t):
+                if not self.negative_observed(t):return True
+            elif self.timer_deadline(t) is None:return True
+            t['risk_ready']=True;t['stop_state']='timer';self.save();return False
+        hard_floor=(dec(t.get('confirmed_floor')) if dec(t.get('confirmed_floor'))>ZERO else goal) if t.get('timer_only') else cycle_loss_floor(t)
         floor=goal if goal>ZERO else hard_floor
-        migrating=bool(t.get('loss_migration_pending'))
+        migrating=bool(t.get('loss_migration_pending')) and not t.get('timer_only')
         # Only the deliberate hard-floor migration may loosen a negative stop.
         # Positive confirmed/requested steps and exits already in flight are
         # never weakened or reversed.
@@ -770,19 +1019,20 @@ class Engine:
         self.sync_exec(t,force=(q!=current_q or not t['open_notified']),flat=(q==0))
         if q==0 and ledger(t['executions'].values())[0]!=0:
             self.recover_orders(t)
-        ex=self.flat_executions(t) if q==0 else list(t['executions'].values())
-        # Existing V8 cycles should retain their ledger. If a saved ledger is
-        # incomplete, restore actual fills by known IDs before sizing the stop.
         expected=q if t['side']=='Buy' else -q
-        if q>0 and ledger(ex)[0]!=expected and t.get('v9_migrated_at') and time.time()-t.get('v9_backfill_at',0)>=10:
-            t['v9_backfill_at']=time.time();self.save()
-            ids=t.setdefault('order_ids',{})
-            for link in t['links']:
-                order=self.api.order(sym,link)
-                if order and order.get('orderLinkId')==link and order.get('symbol')==sym and order.get('orderId'):
-                    ids[order['orderId']]=link
-            self.sync_exec(t,force=True,flat=False,backfill=True)
-            ex=list(t['executions'].values())
+        if q>0 and (ledger(t['executions'].values())[0]!=expected or t.get('unmapped_exec')):
+            # The original recovery was gated on v9_migrated_at, so NEW
+            # V10 cycles could never replay their missing entry/average.
+            recovered=self.recover_orders(t,flat=False)
+            if recovered:
+                # Fresh position/order proof BEFORE taking action using
+                # reconstructed data; a fill may have raced the replay.
+                if not self.refresh():return
+                nowpos=next((p for p in self.last_positions if p.get('symbol')==sym),None)
+                if not nowpos or nowpos.get('side')!=t['side'] or dec(nowpos.get('size'))!=q:return
+                orders=[o for o in self.last_orders if o.get('symbol')==sym and self.owned_order(o)]
+                LOG.info('ACTIVE_LEDGER_REPLAY %s qty=%s reconstructed=%s',sym,q,ledger(self.flat_executions(t))[0])
+        ex=self.flat_executions(t)
         actual,cash,fees,funding=ledger(ex,t['funding'].values())
         t['last_q']=fmt(q);t['cash']=fmt(cash);t['fees']=fmt(fees);t['funding_net']=fmt(funding)
         entry_fills=[x for x in ex if x.get('orderLinkId')==t['entry']]
@@ -808,7 +1058,7 @@ class Engine:
                     self.release_confirmed_flat(t)
                 return
             # Wait until fill history reflects flat position. Late average race is reconciled next tick.
-            if actual!=0 or any(e.get('side')==t['side'] and e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION for e in ex):
+            if t.get('unmapped_exec') or actual!=0 or any(e.get('side')==t['side'] and e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION for e in ex):
                 t.pop('flat_reduce_proof',None)
                 if time.time()-t.setdefault('unresolved_flat_since',time.time())>20:
                     self.trade_stop(t,f'{sym}: закрытие пока не подтверждено историей; слот сохранён.')
@@ -871,7 +1121,7 @@ class Engine:
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
                         averaged=bool(avg_fills),closed_at=closed_at,duration=max(0,closed_at-entered_at),signal_id=t['signal_id'],circles=t.get('circles',1),
                         strategy_version=t.get('strategy_version',7),risk_version=t.get('risk_version',9),floor_goal=t.get('floor_goal','0'),
-                        loss_floor=fmt(cycle_loss_floor(t)),loss_migration_unconfirmed=bool(t.get('loss_migration_pending')),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
+                        loss_floor=None if t.get('timer_only') else fmt(cycle_loss_floor(t)),timer_only=bool(t.get('timer_only')),timer_mode=t.get('timer_mode'),time_exit=any(e.get('orderLinkId') in t.get('timer_exit_links',[]) for e in ex),loss_migration_unconfirmed=bool(t.get('loss_migration_pending')),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
             self.s['closed'].append(result)
@@ -882,13 +1132,15 @@ class Engine:
                 # verification can lift the episode (or explicit Start).
                 self.fault(f'{sym}: закрытие подтверждено, проверяю остальные позиции.',True)
                 self.push(f'✅ {sym}: закрытие подтверждено полным журналом исполнений и отсутствием позиции/ордера. Слот освобождён.')
-            hard_stop=result['protective_exit'] and dec(t.get('floor_goal'))<=ZERO and cash<ZERO
+            hard_stop=not t.get('timer_only') and result['protective_exit'] and dec(t.get('floor_goal'))<=ZERO and cash<ZERO
             result['hard_stop_exit']=hard_stop;self.save()
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             dur=self.duration_text(result['duration'])
             v=t.get('strategy_version',7)
-            display_v='10.7' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
-            if hard_stop:
+            display_v='11.0' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
+            if result['time_exit']:
+                self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {'2 мин непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
+            elif hard_stop:
                 migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
                 self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
             elif cash>=ZERO:
@@ -906,10 +1158,10 @@ class Engine:
             self.stop(f'{sym}: направление/режим не совпадает с сохранённой сделкой.');return
         if pos.get('leverage') not in ('','5','5.0',5,None):
             self.stop(f'{sym}: плечо отличается от ×5, проверьте вручную.')
-        if actual != (q if t['side']=='Buy' else -q):
+        if actual != (q if t['side']=='Buy' else -q) or t.get('unmapped_exec'):
             if not t.get('ledger_since'):t['ledger_since']=time.time();self.save()
             if time.time()-t['ledger_since']>=30:
-                self.warn('ledger-critical:'+sym,f'{sym}: расхождение исполнения и фактической позиции более 30 секунд. Проверьте тейк в Bybit.',120)
+                self.warn('ledger-critical:'+sym,f'{sym}: расхождение исполнения и фактической позиции более 30 секунд. Повторная сверка всей истории и ордеров по ID.',120)
             else:self.warn('ledger:'+sym,f'{sym}: обычная сверка исполнения и позиции.',60,silent=True)
             return
         t.pop('ledger_since',None)
@@ -921,14 +1173,23 @@ class Engine:
             direction='LONG' if t['side']=='Buy' else 'SHORT'
             mark='🟢' if t['side']=='Buy' else '🔴'
             v=t.get('strategy_version',7)
-            display_v='10.7' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
+            display_v='11.0' if self.is_negative_timer(t) else '10.9' if t.get('timer_only') else '10.8' if cycle_loss_floor(t)==NEW_LOSS_FLOOR else '10.5' if t.get('ladder_unbounded') else '10.4' if cycle_loss_floor(t)==PREVIOUS_LOSS_FLOOR else str(v)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
-            self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
+            timer_label=' · Time Stop 2 мин минуса' if self.is_negative_timer(t) else ' · Time Stop 8 ч' if t.get('timer_only') else ''
+            self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
+        if t.get('timer_only'):
+            self.timer_deadline(t,entry_fills)
+            if (not self.is_negative_timer(t) or t.get('timer_exit_links')) and self.timer_due(t):
+                self.timer_exit(t,q);return
         cycle_target=V10_FINAL_TARGET if t.get('strategy_version',7)>=10 else (FINAL_TARGET if t.get('strategy_version',7)>=8 else TARGET)
         quote=self.api.ticker(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
+        if self.is_negative_timer(t):
+            self.observe_negative(t,q,cash,quote)
+            if self.timer_due(t):
+                self.timer_exit(t,q);return
         if bid<=0 or ask<=0:return
         if self.profit_protection(t,q,cash,quote,orders):return
         if t.get('ladder_unbounded'):
@@ -981,6 +1242,9 @@ class Engine:
         serial=self.fault_serial
         try:ok=self.refresh()
         except Exception as e:
+            for t in self.s['trade'].values():
+                if self.is_negative_timer(t):self.clear_negative_clock(t)
+            self.save()
             self.stop('Ошибка API/сверки: '+str(e),self.transient(e));return
         # Even on unrelated account positions, manage only own persisted positions,
         # no new trades; never touch foreign orders.
@@ -990,18 +1254,25 @@ class Engine:
         for sym,t in list(self.s['trade'].items()):
             orders=[o for o in self.last_orders if o.get('symbol')==sym and self.owned_order(o)]
             t['risk_ready']=False
+            observed=t.get('negative_last_seen')
             try:self.manage(t,bysym.get(sym),orders)
             except Exception as e:
+                if self.is_negative_timer(t):self.clear_negative_clock(t)
                 self.stop(f'{sym}: ошибка сверки {e}',self.transient(e))
+            if self.is_negative_timer(t) and observed==t.get('negative_last_seen') and not t.get('timer_exit_links'):
+                self.clear_negative_clock(t)
             if bysym.get(sym) and sym in self.s['trade'] and not t.get('risk_ready'):
                 since=t.setdefault('risk_unconfirmed_since',time.time())
                 if time.time()-since>30:
-                    self.trade_stop(t,f'{sym}: защитный стоп не подтверждён для всего текущего объёма более 30 секунд. Проверьте Bybit.')
+                    reason=(f'{sym}: Time Stop/сверка не подтверждены более 30 секунд. Проверьте Bybit.' if t.get('timer_only') and dec(t.get('floor_goal'))<=ZERO else f'{sym}: защитный стоп не подтверждён для всего текущего объёма более 30 секунд. Проверьте Bybit.')
+                    self.trade_stop(t,reason)
             else:t.pop('risk_unconfirmed_since',None)
         if self.s.get('v9_migration_pending') and all(t.get('risk_ready') for t in self.s['trade'].values()):
             self.s['v9_migration_pending']=False;self.save()
             self.push('🛡 V10: все сохранённые позиции сверены; стопы подтверждены или позиции закрыты.')
-        if ok and not self.last_error and not self.s.get('recovery'):
+        if self.timer_boot_pending and ok and all(t.get('risk_ready') for t in self.s['trade'].values()):
+            self.timer_boot_pending=False
+        if ok and not self.last_error and not self.s.get('recovery') and not self.timer_boot_pending:
             self.ready=True
         self.save()
         if ok and serial==self.fault_serial:self.try_recovery()
@@ -1018,7 +1289,7 @@ class Engine:
         unprotected=[t['symbol'] for t in self.s['trade'].values() if not t.get('risk_ready')]
         lines=[f'Входы: {status} · связь: {"есть" if self.live_ok else "нет"}']
         if self.s.get('v9_migration_pending'):lines.append('Сверка сохранённых позиций: ожидается подтверждение.')
-        if unprotected:lines.append('Стоп не подтверждён: '+', '.join(unprotected))
+        if unprotected:lines.append('Стоп/сверка не подтверждены: '+', '.join(unprotected))
         if self.s.get('recovery'):
             lines.append('Автовосстановление: '+('ожидает сверки' if self.s['recovery']['auto'] else 'заблокировано; нужна ручная проверка'))
         if self.last_error:lines.append('⚠️ '+str(self.last_error)[:250])
@@ -1038,7 +1309,52 @@ class Engine:
             n=len(rows);values=[dec(x['pnl']) for x in rows];wins=sum(v>ZERO for v in values);losses=sum(v<ZERO for v in values);flat=n-wins-losses
             lines.append(f'{label}: {sum(values,ZERO):+.2f} USDT\n  Сделок {n} · 🟢 {wins} · 🔴 {losses}'+(f' · ⚪ {flat}' if flat else ''))
         return '\n\n'.join(lines)
+    def position_protection_text(self,t):
+        if not t:return 'Стоп: сторонняя позиция'
+        if t.get('timer_only'):
+            if t.get('timer_exit_pending'):return '⏱ Time Stop: закрытие ожидает подтверждения'
+            if dec(t.get('floor_goal'))<=ZERO:
+                deadline=self.timer_deadline(t)
+                if self.is_negative_timer(t) and deadline is None:
+                    return '⏱ Time Stop: таймер сброшен (PnL ≥ 0)' if self.negative_observed(t) else '⏱ Time Stop: ожидание свежей сверки PnL'
+                remaining=self.duration_text(deadline-time.time()) if deadline is not None else 'сверка входа'
+                return f'⏱ Time Stop: {remaining} осталось · денежного стопа нет'
+            return f"Стоп: {t.get('confirmed_floor') if t.get('risk_ready') else 'не подтверждён'} USDT · запрос {t.get('floor_goal')} · {t.get('stop_state','нет')} · лестница"
+        return f"Стоп: {t.get('confirmed_floor') if t.get('risk_ready') else 'перенос: ожидаю подтверждения' if t.get('loss_migration_pending') else 'не подтверждён'} USDT · запрос {fmt(max(dec(t.get('floor_goal')),ZERO)) if dec(t.get('floor_goal'))>ZERO else fmt(cycle_loss_floor(t))} · {t.get('stop_state','нет')}"
+    def session_closed(self):
+        return self.s['closed'][int(self.s.get('stats_session',{}).get('closed_index',0)):]
+    def session_unreconciled(self):
+        return self.s['unreconciled_closed'][int(self.s.get('stats_session',{}).get('unreconciled_index',0)):]
+    def reset_statistics(self):
+        if self.s['enabled'] or self.s.get('recovery'):
+            return '⚠️ Сначала нажмите «Пауза»; дождитесь остановки новых входов.'
+        # No state deletion. Require all owned intent/ledger processing to
+        # finish and a fresh exchange-flat proof before advancing the report boundary.
+        if self.s['trade']:
+            return '⚠️ Сброс невозможен: есть сохранённые позиции/ордера на сверке. Дождитесь освобождения всех слотов.'
+        try:
+            if not self.refresh() or self.last_positions or self.last_orders:
+                return '⚠️ Сброс невозможен: на Bybit ещё есть позиции или ордера.'
+            w=self.api.wallet();equity=dec(w.get('equity'))
+            if not equity.is_finite() or equity<ZERO:return '⚠️ Не удалось подтвердить стартовый equity.'
+            if not self.refresh() or self.last_positions or self.last_orders:
+                return '⚠️ Сброс невозможен: состояние счёта изменилось.'
+        except Exception:
+            return '⚠️ Сброс не выполнен: нет подтверждённой связи с Bybit.'
+        old=self.s.get('stats_session')
+        if old:self.s.setdefault('stats_session_history',[]).append(old)
+        self.s['stats_session']=dict(closed_index=len(self.s['closed']),unreconciled_index=len(self.s['unreconciled_closed']),
+            started_at=time.time(),equity=fmt(equity),signals=self.s['signals'],skipped=self.s['skipped'],
+            skip_reasons=dict(self.s['skip_reasons']),retry_counts=dict(self.s['retry_counts']),
+            entry_unfilled=self.s.get('entry_unfilled',0))
+        self.save()
+        return f'✅ НОВЫЙ ЭКСПЕРИМЕНТ · DEMO\nPnL и график: 0, сделок: 0, сигналы: 0.\nСтартовый equity: {equity:.2f} USDT.\nСтарая история: /stats_archive. Входы на паузе до «Старт».'
     def command(self,text):
+        if text=='/reset_stats':return self.reset_statistics()
+        if text=='/stats_archive':
+            n=int(self.s.get('stats_session',{}).get('closed_index',0))
+            rows=self.s['closed'][:n]
+            return f'📚 АРХИВ ПРЕЖНИХ ЭКСПЕРИМЕНТОВ · DEMO\nЗакрытых сделок: {n}\nЧистый PnL: {sum((dec(x["pnl"]) for x in rows),ZERO):+.4f} USDT\nВ текущий эксперимент не включены.'
         if text in ('▶️ Старт','/trade'):
             if not self.live_ok:return '⏳ Канал пока не подключён. Дождитесь уведомления.'
             serial=self.fault_serial
@@ -1049,7 +1365,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            return f'▶️ DEMO/Cross V10.7: новые входы разрешены. ×5 · 7 общих слотов (двойных до 1) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥1 млн USDT · фильтр спреда выключен · стоп −$50 (все собственные циклы) · лестница без потолка (новые сделки) · один подтверждённый повтор.'
+            return f'▶️ DEMO/Cross V11.0: новые входы разрешены. ×5 · 7 общих слотов (двойных до 2) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥750 тыс. USDT · фильтр спреда выключен · Time Stop 2 мин непрерывного минуса (новые); старые стопы сохранены · лестница без потолка (новые сделки) · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
             self.s['enabled']=False;self.s['recovery']=None;self.last_error=''
             self.recovery_good=0;self.s['retry_pending'].clear();self.save()
@@ -1068,10 +1384,10 @@ class Engine:
             lines=[]
             for p in pos:
                 sym=p['symbol'];t=self.s['trade'].get(sym)
-                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {('без лимитки (лестница)' if t.get('ladder_unbounded') else t.get('target')) if t else 'сторонняя позиция'}\nСтоп: {t.get('confirmed_floor') if t and t.get('risk_ready') else 'перенос: ожидаю подтверждения' if t and t.get('loss_migration_pending') else 'не подтверждён'} USDT · запрос {fmt(max(dec(t.get('floor_goal')),ZERO)) if t and dec(t.get('floor_goal'))>ZERO else fmt(cycle_loss_floor(t)) if t else '—'} · {t.get('stop_state','нет') if t else '—'}")
+                lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {('без лимитки (лестница)' if t.get('ladder_unbounded') else t.get('target')) if t else 'сторонняя позиция'}\n{self.position_protection_text(t)}")
             return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
         if text in ('📊 Статистика','/stats'):
-            cl=self.s['closed'];n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
+            cl=self.session_closed();n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
             wins=sum(dec(x['pnl'])>0 for x in cl)
             floating=ZERO;complete=True
             for p in self.api.positions():
@@ -1096,18 +1412,27 @@ class Engine:
             by_signal+=f'\nV10.5 (без потолка, закрыто): {len(v105)} · PnL {sum((dec(x["pnl"]) for x in v105),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v105)}'
             v107=[x for x in cl if x.get('loss_floor')==fmt(NEW_LOSS_FLOOR)]
             by_signal+=f'\nV10.7 (запрос −50, закрыто): {len(v107)} · PnL {sum((dec(x["pnl"]) for x in v107),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v107)}'
+            timers=[x for x in cl if x.get('timer_only') and x.get('timer_mode')!='negative_continuous']
+            v11=[x for x in cl if x.get('timer_mode')=='negative_continuous']
+            by_signal+=f'\nV10.9 (Time Stop, закрыто): {len(timers)} · PnL {sum((dec(x["pnl"]) for x in timers),ZERO):+.4f} USDT · по таймеру {sum(bool(x.get("time_exit")) for x in timers)}'
+            by_signal+=f'\nV11.0 (2 мин минуса, закрыто): {len(v11)} · PnL {sum((dec(x["pnl"]) for x in v11),ZERO):+.4f} USDT · по таймеру {sum(bool(x.get("time_exit")) for x in v11)}'
             note=f'\nОткрытый PnL (оценка с комиссиями): {floating:+.4f} USDT\nИтог с открытыми: {pnl+floating:+.4f} USDT' if complete else '\nОткрытый PnL пока не сверен полностью; проверьте equity.'
-            if self.s['unreconciled_closed']:note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.s['unreconciled_closed'])} (не включены в итог)."
-            return f"📊 СТАТИСТИКА · DEMO CROSS\n━━━━━━━━━━━━━━\n{self.period_stats(cl)}\n\nОбщий винрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1"+by_signal+note
+            if self.session_unreconciled():note+=f"\nЗакрыто на бирже, PnL не сверен: {len(self.session_unreconciled())} (не включены в итог)."
+            if self.s.get('stats_session'):
+                ss=self.s['stats_session'];stamp=datetime.fromtimestamp(ss['started_at'],MINSK).strftime('%d.%m.%Y %H:%M')
+                note+=f"\nЭксперимент с {stamp} (Минск). Стартовый equity {dec(ss['equity']):.2f} USDT. Старая история в архиве."
+            return f"📊 СТАТИСТИКА · DEMO CROSS\n━━━━━━━━━━━━━━\n{self.period_stats(cl)}\n\nОбщий винрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЗанятые слоты: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/2"+by_signal+note
         if text in ('📡 Сигналы','/signals'):
-            reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(self.s['skip_reasons'].items(),key=lambda kv:-kv[1]) if v)
-            recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in self.s['recent_skips'][-5:][::-1])
-            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']}\nПропущено: {self.s['skipped']}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/1\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 1, без резервирования.\nОборот 24ч ≥1 млн USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Стоп −50 USDT для всех собственных циклов; положительная защита сохраняется. Фактический итог может отличаться."
+            baseline=self.s.get('stats_session',{})
+            counts={k:v-baseline.get('skip_reasons',{}).get(k,0) for k,v in self.s['skip_reasons'].items()}
+            reasons='\n'.join(f'• {k}: {v}' for k,v in sorted(counts.items(),key=lambda kv:-kv[1]) if v>0)
+            recent='\n'.join(f"• {x['symbol']}: {x['reason']}" + (f" ({x['detail']})" if x['detail'] else '') for x in [row for row in self.s['recent_skips'] if row['time']>=baseline.get('started_at',0)][-5:][::-1])
+            msg=f"📡 @{SOURCE}\nСвязь: {'есть' if self.live_ok else 'нет'}\nПолучено сигналов: {self.s['signals']-baseline.get('signals',0)}\nПропущено: {self.s['skipped']-baseline.get('skipped',0)}\nЗанято слотов: {len(self.s['trade'])}/7 · двойных {self.double_slots()}/2\nВход: 🟢/🔴 1 кружок (3–5%), 🟢🟢/🔴🔴 2 кружка (5–7%). Общая пауза ≥{COOLDOWN_MINUTES} мин после любого сигнала тикера. Двойных максимум 2, без резервирования.\nОборот 24ч ≥750 тыс. USDT (только новые входы и повтор). Фильтр спреда выключен. Рыночный вход IOC: лимит проскальзывания 0,10%. Time Stop 2 мин непрерывного минуса для новых циклов без отрицательного стопа; старые стопы сохранены. Положительная защита сохраняется. Фактический итог может отличаться."
             msg+='\n'+self.status_lines()
-            rc=self.s['retry_counts']
-            msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
+            rc={k:v-baseline.get('retry_counts',{}).get(k,0) for k,v in self.s['retry_counts'].items()}
+            msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)-baseline.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
             msg+='\nV10.5: лестница новых сделок без потолка; 1 повтор на новом сигнале того же направления после подтверждённого нулевого входа (≤60 сек).'
-            if reasons:msg+='\n\nПричины пропусков за всё время (включая старые версии):\n'+reasons
+            if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        return f"🤖 Impulse DEMO V10.7 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 1) · $100 + $100\nСтоп −$50 (все собственные циклы) · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥1 млн USDT/24ч · спред без фильтра\nУправление кнопками ниже."
+        return f"🤖 Impulse DEMO V11.0 · CROSS\n{self.status_lines()}\n×5 · до 7 позиций (двойных до 2) · $100 + $100\nTime Stop 2 мин непрерывного минуса (новые); старые стопы сохранены · лестница без потолка · {COOLDOWN_MINUTES} мин · оборот ≥750 тыс. USDT/24ч · спред без фильтра\nУправление кнопками ниже."
