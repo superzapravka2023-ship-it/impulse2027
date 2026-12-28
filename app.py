@@ -3,7 +3,7 @@ import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,ur
 from pathlib import Path
 from bybit import Bybit
 from market_ws import QuoteFeed
-from impulse_feed import ImpulseFeed
+from fast_ladder import FastLadder,SweepClock
 from engine import Engine, StatusNotice, MINSK
 from dataclasses import dataclass
 from pnl_chart import summarize, render, caption
@@ -188,8 +188,8 @@ def reader_thread(c,q):
 def run():
     c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed)
     incoming=queue.Queue();outgoing=queue.Queue()
-    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);impulse=ImpulseFeed(Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET).public_ticker_universe);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=116,impulse_feed=impulse)
-    feed.set_symbols(engine.s['trade']);feed.start();impulse.start()
+    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=118);observer=FastLadder(feed);clock=SweepClock()
+    feed.set_symbols(engine.s['trade']);feed.start();observer.start()
     for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
         threading.Thread(target=f,args=args,daemon=True).start()
     # A running persisted state must pass reconciliation after restart
@@ -199,10 +199,9 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V11.6.1 Cross (порог потока ≥60%) ($200 без добора, Market Reduce Only −1,00 без Time Stop, живой WS-фильтр, ранняя защита +0,35): ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V11.8 Cross ($200 без добора, Market Reduce Only −6,00 без Time Stop, 1–3 кружка, повтор ≤3 сек пропускается, оборот ≥750 тысяч, WS-фильтр входа выключен; наблюдение 100 мс): ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
-    next_tick=0;fast_after=0
     try:
         while not stop.is_set():
             try:evt=incoming.get(timeout=.10)
@@ -216,8 +215,7 @@ def run():
                             feed.set_symbols(engine.s['trade'])
                             # A new reservation gets prompt account proof,
                             # rather than waiting out the previous idle interval.
-                            next_tick=min(next_tick,time.monotonic())
-                            fast_after=min(fast_after,time.monotonic())
+                            clock.urgent(time.monotonic())
                     elif evt[0]=='live':
                         old=engine.live_ok
                         engine.set_live(evt[1])
@@ -228,24 +226,30 @@ def run():
                         outgoing.put(command_reply(engine,evt[1]))
                     elif evt[0]=='notice_ack':
                         engine.ack_notice(evt[1])
-                now=time.monotonic()
-                # Throttle extra sweeps globally: no loop per WS packet and
-                # no burst of REST requests when several symbols move.
-                priority=engine.fast_priority(feed) if now>=fast_after and store.data['trade'] else []
-                if now>=next_tick or priority:
+                # Observer uses only a copied immutable watchlist and public
+                # WS cache. Main thread alone reconciles and submits orders.
+                observer.set_watch(engine.ladder_watch())
+                now=time.monotonic();hints=observer.get()
+                priority=[]
+                if now>=clock.fast_due:
+                    priority=[sym for sym,(cycle,goal) in hints.items() if engine.s['trade'].get(sym,{}).get('base')==cycle]
+                    # Older timer/legacy trades retain the previous wake logic.
+                    if store.data['trade']:
+                        priority+= [sym for sym in engine.fast_priority(feed) if not engine.is_v115(engine.s['trade'].get(sym,{})) and sym not in priority]
+                kind=clock.due(now,priority)
+                if kind:
                     if engine.ready or store.data['trade'] or store.data.get('recovery'):
-                        start=time.monotonic()
-                        engine.tick(priority=priority)
-                        if priority:LOG.info('MARKET_WS_WAKE symbols=%s reconcile_ms=%s',','.join(priority),int((time.monotonic()-start)*1000))
-                    feed.set_symbols(engine.s['trade'])
-                    end=time.monotonic();next_tick=end+1.0;fast_after=end+.50
+                        start=time.monotonic();engine.tick(priority=priority,fast_only=(kind=='fast'))
+                        if priority:LOG.info('MARKET_WS_WAKE mode=%s symbols=%s reconcile_ms=%s',kind,','.join(priority),int((time.monotonic()-start)*1000))
+                    feed.set_symbols(engine.s['trade']);observer.set_watch(engine.ladder_watch())
+                    clock.finished(kind,time.monotonic(),bool(priority))
             except Exception as e:
                 # Preserve all exchange orders and reservations; the
                 # recovery state machine is the only automatic re-enable.
                 engine.stop('Ошибка API/сверки: '+str(e),engine.transient(e))
-                next_tick=time.monotonic()+2;fast_after=next_tick
+                observer.set_watch(());clock.failed(time.monotonic())
     finally:
-        impulse.close();feed.close();engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
+        observer.close();feed.close();engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
 
 if __name__=='__main__':
     signal.signal(signal.SIGTERM,lambda *_:stop.set())
