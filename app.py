@@ -3,6 +3,7 @@ import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,ur
 from pathlib import Path
 from bybit import Bybit
 from market_ws import QuoteFeed
+from impulse_feed import ImpulseFeed
 from engine import Engine, StatusNotice, MINSK
 from dataclasses import dataclass
 from pnl_chart import summarize, render, caption
@@ -187,8 +188,8 @@ def reader_thread(c,q):
 def run():
     c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed)
     incoming=queue.Queue();outgoing=queue.Queue()
-    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age)
-    feed.set_symbols(engine.s['trade']);feed.start()
+    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);impulse=ImpulseFeed(Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET).public_ticker_universe);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=116,impulse_feed=impulse)
+    feed.set_symbols(engine.s['trade']);feed.start();impulse.start()
     for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
         threading.Thread(target=f,args=args,daemon=True).start()
     # A running persisted state must pass reconciliation after restart
@@ -198,7 +199,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V11.5 Cross ($200 без добора, условный Market Reduce Only −2,40 без Time Stop, ранняя защита +0,35, частая лестница): ожидаю канал и сверку сохранённых позиций.')
+        LOG.info('Impulse DEMO V11.6.1 Cross (порог потока ≥60%) ($200 без добора, Market Reduce Only −1,00 без Time Stop, живой WS-фильтр, ранняя защита +0,35): ожидаю канал и сверку сохранённых позиций.')
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
     next_tick=0;fast_after=0
@@ -244,7 +245,7 @@ def run():
                 engine.stop('Ошибка API/сверки: '+str(e),engine.transient(e))
                 next_tick=time.monotonic()+2;fast_after=next_tick
     finally:
-        feed.close();engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
+        impulse.close();feed.close();engine.save();store.close();LOG.info('Graceful stop: exchange orders remain active.')
 
 if __name__=='__main__':
     signal.signal(signal.SIGTERM,lambda *_:stop.set())

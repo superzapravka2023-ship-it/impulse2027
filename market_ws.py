@@ -10,7 +10,7 @@ MAX_AGE=2.0
 MAX_SOURCE_AGE_MS=2500
 MAX_FUTURE_MS=1000
 FIELDS=('bid1Price','ask1Price','lastPrice')
-SYMBOL=re.compile(r'^[A-Z0-9]{2,32}USDT$')
+SYMBOL=re.compile(r'^[A-Z0-9]{1,32}USDT$')
 
 class QuoteFeed:
     def __init__(self,monotonic=time.monotonic,wall=time.time):

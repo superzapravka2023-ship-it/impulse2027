@@ -90,6 +90,11 @@ class Bybit:
         a=self.call('/v5/market/tickers',{'category':'linear','symbol':s}).get('list',[])
         if not a:raise ValueError('Нет котировки')
         return a[0]
+    def public_ticker_universe(self):
+        # Same documented DEMO market endpoint, independent background client.
+        rows=self.call('/v5/market/tickers',{'category':'linear'}).get('list')
+        if not isinstance(rows,list):raise TransportError('missing universe list')
+        return rows
     def management_ticker(self,s):
         # Entry and final submission rechecks still use DEMO REST ticker.
         # Public WS is only a fresh read-only quote for the main manage pass.

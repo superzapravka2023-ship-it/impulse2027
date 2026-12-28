@@ -11,6 +11,7 @@ V114_ADD_NOTIONAL=D('200')
 V114_ADD_MOVE=D('.015')
 HYBRID_LOSS_FLOOR=D('-20')
 V115_LOSS_FLOOR=D('-2.40')
+V116_LOSS_FLOOR=D('-1.00')
 HYBRID_GAP=D('.10')
 HYBRID_CUSHION=D('.04')
 HYBRID_LEVELS=tuple(map(D,('.60','.80','.95','1.00','1.10','1.20','1.40')))
@@ -49,6 +50,9 @@ def dec(v):
 def cycle_loss_floor(trade):
     # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
+    if trade.get("fixed_v116") is True:
+        if trade.get("fixed_v115") is not True or floor!=V116_LOSS_FLOOR:raise ValueError("Некорректный стоп V11.6")
+        return floor
     if trade.get("fixed_v115") is True:
         if floor!=V115_LOSS_FLOOR:raise ValueError("Некорректный стоп V11.5")
         return floor
