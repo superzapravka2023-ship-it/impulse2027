@@ -40,7 +40,7 @@ class Fake:
     def protective_stop(self,s,side,qty,link,trigger):
         self.stop_created.append((s,side,qty,link,trigger))
         self.os[link]=dict(symbol=s,side=side,qty=qty,leavesQty=qty,cumExecQty='0',triggerPrice=trigger,
-            orderLinkId=link,orderStatus='Untriggered',reduceOnly=True,closeOnTrigger=True)
+            orderLinkId=link,orderStatus='Untriggered',reduceOnly=True,closeOnTrigger=True,orderType='Market',triggerBy='LastPrice',triggerDirection=2 if side=='Sell' else 1,positionIdx=0)
         return {'orderId':'exchange-'+link}
     def amend_stop(self,s,link,qty,trigger):
         self.stop_amends.append((s,link,qty,trigger))

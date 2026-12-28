@@ -11,7 +11,7 @@ class Average114(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.store=Store(self.tmp.name,'demo')
         self.api=Fake();self.notes=[];self.clock=1000.
         self.p=patch('engine.time.monotonic',side_effect=lambda:self.clock);self.p.start()
-        self.e=Engine(self.api,self.store,self.notes.append)
+        self.e=Engine(self.api,self.store,self.notes.append,hybrid_revision=114)
         self.e.boot();self.e.set_live(True);self.e.s['enabled']=True
     def tearDown(self):
         self.p.stop();self.store.close();self.tmp.cleanup()
@@ -34,7 +34,7 @@ class Average114(unittest.TestCase):
         return order
     def restart(self):
         self.store.save();self.store.close();self.store=Store(self.tmp.name,'demo')
-        self.e=Engine(self.api,self.store,self.notes.append);self.e.boot();self.e.set_live(True)
+        self.e=Engine(self.api,self.store,self.notes.append,hybrid_revision=114);self.e.boot();self.e.set_live(True)
     def settle(self,t):
         self.tick();self.tick();t['settle_since']=time.time()-10;self.tick()
     def test_exact_one_average_long_and_short_after_insurance(self):
