@@ -92,6 +92,6 @@ class Grid123Tests(unittest.TestCase):
         self.assertTrue(t['grid_frozen']);self.assertFalse(self.e.s['enabled']);self.assertFalse(self.e.s.get('recovery'))
         self.assertTrue(all(g['terminal'] for g in t['grid_orders'].values()))
     def test_ui_and_entrypoint(self):
-        self.assertIn('hybrid_revision=123',Path('app.py').read_text())
+        self.assertIn('hybrid_revision=124',Path('app.py').read_text())
         self.assertIn('V12.3',self.e.command('/start'));self.assertIn('3',self.e.command('/signals'))
 if __name__=='__main__':unittest.main()

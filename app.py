@@ -188,7 +188,7 @@ def reader_thread(c,q):
 def run():
     c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed)
     incoming=queue.Queue();outgoing=queue.Queue()
-    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=123);observer=FastLadder(feed);clock=SweepClock()
+    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=124);observer=FastLadder(feed);clock=SweepClock()
     feed.set_symbols(engine.s['trade']);feed.start();observer.start()
     for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
         threading.Thread(target=f,args=args,daemon=True).start()
@@ -199,7 +199,7 @@ def run():
     try:
         engine.boot()
         LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V12.3 Cross: %s; ожидаю канал и сверку сохранённых позиций.',engine.grid123_text())
+        LOG.info('Impulse DEMO V12.4 Cross: %s; ожидаю канал и сверку сохранённых позиций.',engine.fixed124_text())
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
     try:
