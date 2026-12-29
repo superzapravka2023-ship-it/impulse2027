@@ -156,11 +156,11 @@ class Engine:
         if running and not episode:
             episode=dict(reason=reason,initial_reason=reason,auto=bool(recoverable),started=time.time())
             self.s['recovery']=episode
-            self.status_notice('⏸ АВАРИЙНАЯ ПАУЗА · DEMO\n━━━━━━━━━━━━━━\nПричина: '+reason+
+            self.status_notice('⏸ АВАРИЙНАЯ ПАУЗА · '+self.mode_label()+'\n━━━━━━━━━━━━━━\nПричина: '+reason+
                 ('\n🔄 Автоматическая сверка и восстановление связи.' if recoverable else '\n⚠️ Требуется ручная проверка; автозапуск заблокирован.'))
         elif episode and episode['auto'] and not recoverable:
             episode['auto']=False;episode['reason']=reason
-            self.status_notice('⚠️ ВОССТАНОВЛЕНИЕ ОСТАНОВЛЕНО · DEMO\n'+reason+'\nТребуется ручная проверка.')
+            self.status_notice('⚠️ ВОССТАНОВЛЕНИЕ ОСТАНОВЛЕНО · '+self.mode_label()+'\n'+reason+'\nТребуется ручная проверка.')
         elif episode and episode['auto']:
             episode['reason']=reason
         self.save()
@@ -291,7 +291,7 @@ class Engine:
         self.s['recovery']=None;self.s['enabled']=True;self.ready=True;self.last_error=''
         self.recovery_good=0;self.s['retry_pending'].clear()
         if old:
-            self.status_notice('▶️ ТОРГОВЛЯ ВОЗОБНОВЛЕНА · DEMO\n━━━━━━━━━━━━━━\n✅ Входы разрешены. '+how+'.\nПозиции, ордера и защита сверены.\nПричина паузы: '+old.get('initial_reason',old['reason']))
+            self.status_notice('▶️ ТОРГОВЛЯ ВОЗОБНОВЛЕНА · '+self.mode_label()+'\n━━━━━━━━━━━━━━\n✅ Входы разрешены. '+how+'.\nПозиции, ордера и защита сверены.\nПричина паузы: '+old.get('initial_reason',old['reason']))
         else:self.save()
     def boot(self):
         a=self.api.account()
@@ -1978,7 +1978,7 @@ class Engine:
             v=t.get('strategy_version',7)
             display_v=self.display_version(t)
             if result['time_exit']:
-                self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {str(self.negative_seconds(t))+' сек непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
+                self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {str(self.negative_seconds(t))+' сек непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
             elif hard_stop:
                 migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
                 bl_note=''
@@ -1986,13 +1986,13 @@ class Engine:
                     until=self.blacklist_add(sym)
                     hrs=max(1,int((until-time.time())/3600+0.5))
                     bl_note=f'\n🚫 Blacklist {hrs}ч — новые входы по тикеру закрыты'
-                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+bl_note,kind='stop')
+                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+bl_note,kind='stop')
             elif cash>=ZERO:
                 stage=dec(t.get('confirmed_floor'))
                 final=V10_FINAL_TARGET if v>=10 else (FINAL_TARGET if v>=8 else TARGET)
                 tp_fill=any(e.get('orderLinkId') in t.get('tp_links',[]) for e in exit_exec)
                 how='Ручное закрытие' if manual else (f'Финальный тейк {final:.2f}' if tp_fill and not result['protective_exit'] else (f'Защищённая ступень {stage:+.2f}' if result['protective_exit'] and stage>ZERO else ('Защитный выход: ступень не подтверждена' if result['protective_exit'] else 'Закрытие позиции')))
-                self.push(f"💰 TAKE · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+self.take_pnl_footer(),kind='take')
+                self.push(f"💰 TAKE · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+self.take_pnl_footer(),kind='take')
             else:
                 self.push(f"ℹ️ Закрыта {sym} {direction}: PnL {cash:+.4f} USDT; не классический стоп {fmt(cycle_loss_floor(t))}; manual={manual} protective={result['protective_exit']} floor={t.get('floor_goal')}")
             return
@@ -2454,7 +2454,7 @@ class Engine:
             self.save();return '⏸ Новые входы остановлены вручную. Автовосстановление отключено до «Старт». Тейки и защита открытых позиций продолжают обслуживаться.'
         if text in ('💰 Баланс','/balance'):
             w=self.api.wallet()
-            return f"💰 DEMO BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНачальная маржа при 7 новых входах по $200 ≈ $280 без комиссий; старые V11.4 могут иметь добор. Cross использует общий баланс; это не предел потерь."
+            return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · стоп −5 · до 3 слотов (риск ≈ −15 USDT).\nCross: общая маржа; стоп не зависит от размера счёта.")
         if text in ('📂 Позиции','/positions'):
             pos=self.api.positions()
             if not pos:return '📂 Открытых позиций нет.\n'+self.status_lines()
@@ -2555,7 +2555,7 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        if self.hybrid_revision==124:return f'🤖 Impulse DEMO V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
+        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==123:return f'🤖 Impulse DEMO V12.3.1 · CROSS\n{self.status_lines()}\n×5 · '+self.grid123_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==122:return f'🤖 Impulse DEMO V12.2 · CROSS\n{self.status_lines()}\n×5 · '+self.grid122_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==121:return f"🤖 Impulse DEMO V12.1 · CROSS\n{self.status_lines()}\n×5 · 4 общих слота · 1–3 кружка · повтор ≤3 сек пропускается · $100/$200/$400 · оборот ≥750 тыс. · стоп −50 после третьего уровня · лестница 0,3% без потолка · WS наблюдение 100 мс · старые циклы сохранены"
