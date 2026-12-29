@@ -96,7 +96,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return '6 слотов · $100 · парашют '+fmt(V124_LOSS_FLOOR)+' · выход без импульса (stall) · лестница +0,25 · BE · max 2 входа/60с'
+        return '6 слотов · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · без stall · лестница +0,25 · BE · max 2 входа/60с'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def save(self):self.store.save()
     def push(self,msg,kind=None):

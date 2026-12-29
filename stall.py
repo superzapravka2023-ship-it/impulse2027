@@ -15,7 +15,7 @@ def _env_dec(name,default):
     try:return D(os.environ.get(name,default))
     except Exception:return D(default)
 
-STALL_ENABLED = os.environ.get('STALL_EXIT','1').strip()=='1'
+STALL_ENABLED = os.environ.get('STALL_EXIT','0').strip()=='1'  # default OFF: pure fixed stop experiment
 # Observation window: enough to see if impulse developed, not a forced exit clock.
 STALL_SECONDS = _env_dec('STALL_SECONDS','12')
 MIN_HOLD_SECONDS = _env_dec('STALL_MIN_HOLD','3')
