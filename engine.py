@@ -2185,10 +2185,11 @@ class Engine:
             lines.append(f'{label}: {sum(values,ZERO):+.2f} USDT\n  Сделок {n} · 🟢 {wins} · 🔴 {losses}'+(f' · ⚪ {flat}' if flat else ''))
         return '\n\n'.join(lines)
 
-    def period_pnl_since(self,start_ts,now=None):
+    def period_pnl_since(self,start_ts,now=None,rows=None):
+        # Only count the provided rows (session by default via take_pnl_footer).
         now=time.time() if now is None else now
         total=ZERO
-        for x in self.s.get('closed') or []:
+        for x in (rows if rows is not None else self.s.get('closed') or []):
             try:
                 if x.get('closed_at') is None:continue
                 ts=float(x['closed_at'])
@@ -2199,16 +2200,30 @@ class Engine:
         return total
 
     def take_pnl_footer(self):
+        # Same cohort as «Статистика»: only the current experiment session,
+        # not the pre-FADE archive. Matches stats numbers, not old archive.
         now=time.time()
+        rows=self.session_closed()
+        ss=self.s.get('stats_session') or {}
+        session_start=float(ss['started_at']) if ss.get('started_at') not in ('',None) else None
         midnight=datetime.fromtimestamp(now,MINSK).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
-        day=self.period_pnl_since(midnight,now)
-        week=self.period_pnl_since(now-7*86400,now)
+        day_start=midnight if session_start is None else max(midnight,session_start)
+        week_start=(now-7*86400) if session_start is None else max(now-7*86400,session_start)
+        day=self.period_pnl_since(day_start,now,rows)
+        week=self.period_pnl_since(week_start,now,rows)
+        session=self.period_pnl_since(session_start,now,rows) if session_start is not None else week
         dcol='🟢' if day>0 else '🔴' if day<0 else '⚪'
         wcol='🟢' if week>0 else '🔴' if week<0 else '⚪'
+        scol='🟢' if session>0 else '🔴' if session<0 else '⚪'
+        stamp=''
+        if session_start is not None:
+            stamp=datetime.fromtimestamp(session_start,MINSK).strftime('%H:%M')
+        head=f"📊 P&L СЕССИИ · с {stamp}" if stamp else "📊 P&L СЕССИИ"
         return (f"\n━━━━━━━━━━━━━━\n"
-                f"📊 P&L СЕЙЧАС\n"
-                f"{dcol} Сутки:  {day:+.2f} USDT\n"
-                f"{wcol} Неделя: {week:+.2f} USDT")
+                f"{head}\n"
+                f"{dcol} Сутки:   {day:+.2f} USDT\n"
+                f"{wcol} 7 дней:  {week:+.2f} USDT\n"
+                f"{scol} Сессия:  {session:+.2f} USDT")
 
     def blacklist_until(self,symbol):
         bl=self.s.get('blacklist') or {}
