@@ -96,8 +96,12 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return '6 слотов · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · без stall · лестница +0,25 · BE · max 2 входа/60с'
+        return 'FADE · 6 слотов · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→short / short→long · без stall · лестница +0,25 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
+    def fade_side(self,signal_side):
+        """V12.4 FADE: signal LONG→SHORT, SHORT→LONG. Other revisions follow signal."""
+        if self.hybrid_revision!=124:return signal_side
+        return 'Sell' if signal_side=='Buy' else 'Buy'
     def save(self):self.store.save()
     def push(self,msg,kind=None):
         # Only confirmed trade events are unsolicited Telegram messages.
@@ -383,7 +387,7 @@ class Engine:
                 elapsed=sig.epoch-pending['epoch']
                 if elapsed>RETRY_WINDOW_SECONDS or time.time()-pending['epoch']>RETRY_WINDOW_SECONDS+2:
                     self.s['retry_pending'].pop(sig.symbol,None);self.save()
-                elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and sig.side==pending['side']:
+                elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and self.fade_side(sig.side)==pending['side']:
                     retry=pending
                     # Consume before any check or external operation. No third try.
                     self.s['retry_pending'].pop(sig.symbol,None);self.save()
@@ -429,6 +433,8 @@ class Engine:
     def enter(self,sig,retry=None):
         if self.hybrid_revision in (121,122,123,124) and time.time()<self.s.get("entry_quarantine",{}).get(sig.symbol,0):
             self.skip("Временная сверка тикера после неопределённого входа",sig);return
+        # V12.4 FADE: trade opposite to signal direction.
+        trade_side=self.fade_side(sig.side)
         # Skip stale impulse before any API work (MAX_SIGNAL_AGE_SECONDS, default 8).
         age=time.time()-sig.epoch
         if age>self.max_age or age<-2:
@@ -509,7 +515,7 @@ class Engine:
             self.skip('Оборот 24ч <750 тыс. USDT',sig,f'{str(turnover)[:60]} USDT');return
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
-        p=ask if sig.side=='Buy' else bid
+        p=ask if trade_side=='Buy' else bid
         new_hybrid=self.hybrid and self.new_time_stop and self.negative_timer
         qty=qty_for(NOTIONAL if self.hybrid_revision==124 else GRID123_SIZES[0] if self.hybrid_revision==123 else GRID122_SIZES[0] if self.hybrid_revision==122 else HYBRID_NOTIONAL if new_hybrid and self.hybrid_revision!=121 else NOTIONAL,p,step,qdata['minOrderQty'],qdata.get('minNotionalValue','0'),qdata.get('maxMktOrderQty','0'))
         if self.hybrid_revision in (121,122,123):
@@ -518,7 +524,7 @@ class Engine:
             if available not in ("",None) and dec(available)<sum(sizes)/D(5)+D(".50"):
                 self.skip("Недостаточная маржа для полной сетки",sig);return
             # Validate worst-case combined quantity before initial entry.
-            p2=average_price(p,sig.side,tick,moves[0]);p3=average_price(p2,sig.side,tick,moves[1]);maxmarket=dec(qdata.get("maxMktOrderQty","0"))
+            p2=average_price(p,trade_side,tick,moves[0]);p3=average_price(p2,trade_side,tick,moves[1]);maxmarket=dec(qdata.get("maxMktOrderQty","0"))
             q2=qty_for(sizes[1],p2,step,qdata["minOrderQty"],qdata.get("minNotionalValue","0"),qdata.get("maxOrderQty","0"));q3=qty_for(sizes[2],p3,step,qdata["minOrderQty"],qdata.get("minNotionalValue","0"),qdata.get("maxOrderQty","0"))
             if maxmarket<=ZERO or qty+q2+q3>maxmarket:raise ValueError("Суммарный объём сетки превышает Market limit")
         self.api.leverage(sig.symbol)
@@ -528,7 +534,7 @@ class Engine:
         if not ok:return
         # Persist reservation prior to sending, with deterministic exchange id.
         base=link_id(sig);link=base+'e'
-        t=dict(symbol=sig.symbol,side=sig.side,circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
+        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=(self.hybrid_revision==124),circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
              entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
              minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
              maxlimit=str(qdata.get('maxOrderQty','0')),maxmarket=str(qdata.get('maxMktOrderQty','0')),maker=str(maker),fee_verified=verified,
@@ -575,7 +581,7 @@ class Engine:
         try:
             start_req=time.monotonic()
             LOG.info('ENTRY_REQUEST %s signal_age_ms=%s',sig.symbol,int(1000*(time.time()-sig.epoch)))
-            response=self.api.create(sig.symbol,sig.side,fmt(qty),link)
+            response=self.api.create(sig.symbol,trade_side,fmt(qty),link)
             LOG.info('ENTRY_ACK %s request_ms=%s signal_age_ms=%s',sig.symbol,int(1000*(time.monotonic()-start_req)),int(1000*(time.time()-sig.epoch)))
             if response.get('orderId'):t['order_ids']={response['orderId']:link}
             t['entry_state']='submitted'
@@ -2011,6 +2017,9 @@ class Engine:
             display_v=self.display_version(t)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
             timer_label=f' · условный Market стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)' if self.is_v115(t) else f' · Time Stop {self.negative_seconds(t)} сек · аварийный −20 (ожидает подтверждения)' if self.is_hybrid(t) else ' · Time Stop 2 мин минуса' if self.is_negative_timer(t) else ' · Time Stop 8 ч' if t.get('timer_only') else ''
+            if t.get('fade_v124'):
+                sig_dir='LONG' if t.get('signal_side')=='Buy' else 'SHORT'
+                timer_label=f' · FADE против {sig_dir} · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
             if t.get('grid_v121'):
                 sizes,_=grid_policy(t);timer_label=' · сетка $'+'/'.join(fmt(v) for v in sizes)+' · стоп '+fmt(cycle_loss_floor(t))+' после третьего уровня'
             self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
