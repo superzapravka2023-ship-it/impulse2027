@@ -23,3 +23,9 @@
 
 API: https://bybit-exchange.github.io/docs/v5/order/create-order ; https://bybit-exchange.github.io/docs/v5/order/amend-order ; https://www.bybit.com/help-center/article/Take-Profit-and-Stop-Loss
 Тесты: python -m unittest discover -s tests -q.
+
+## V12.4 · дополнение: правило «не пошла — выход» и скорость
+- Цикл без подтверждённой ступени лестницы через STALL_SECONDS (по умолчанию 45 с) закрывается рыночным reduce-only, если чистый PnL ниже STALL_MIN_NET (+0,10). Цикл с подтверждённой ступенью не закрывается этим правилом.
+- Стоп −0,75 не изменён.
+- Скорость: FAST_SWEEP_INTERVAL 0,25 с, FULL_SWEEP_INTERVAL 0,50 с (раньше 0,5 и 1,0). Переменные описаны в RAILWAY-VARIABLES-V12.4-STALL.md.
+- Удалён мёртвый модуль impulse_feed.py (не использовался ботом).

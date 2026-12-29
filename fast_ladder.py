@@ -4,11 +4,17 @@ from dataclasses import dataclass
 from decimal import InvalidOperation
 from strategy import hybrid_lock,grid_lock,V113_LEVELS,dec,ZERO
 LOG=logging.getLogger('impulse')
+import os
+def _f(name,default):
+    try:return float(os.environ.get(name,default))
+    except ValueError:return float(default)
 OBS_INTERVAL=.10
 HINT_MAX_AGE=.25
 MAX_FAST_QUOTE_AGE_MS=500
-FAST_SWEEP_INTERVAL=.50  # globally, at most two extra targeted reconciliations/sec
-FULL_SWEEP_INTERVAL=1.
+# Speed knobs (Railway variables). Lower = faster reaction, more REST calls.
+# If Bybit returns rate-limit errors (retCode 10006/10018), raise these back.
+FAST_SWEEP_INTERVAL=_f('FAST_SWEEP_INTERVAL','.25')
+FULL_SWEEP_INTERVAL=_f('FULL_SWEEP_INTERVAL','.50')
 
 @dataclass(frozen=True)
 class Watch:

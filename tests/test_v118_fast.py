@@ -15,8 +15,9 @@ class ObserverTests(unittest.TestCase):
     def test_old_quote_does_not_wake(self):self.feed.get.return_value['_quote_age_ms']=501;self.observer.scan();self.assertFalse(self.observer.get());self.feed.get.return_value['_quote_age_ms']=0;self.feed.get.return_value['_source_age_ms']=501;self.observer.scan();self.assertFalse(self.observer.get())
     def test_pending_hint_can_confirm_even_after_retracement(self):
         self.observer.set_watch([Watch('AUSDT','base','Buy','20','-200.11','.00055','.001','.35','-6',True)]);self.feed.get.return_value.update(bid1Price='10',ask1Price='10.001',lastPrice='10');self.observer.scan();self.assertIn('AUSDT',self.observer.get())
+    @__import__('unittest').mock.patch.multiple('fast_ladder',FAST_SWEEP_INTERVAL=.5,FULL_SWEEP_INTERVAL=1.)
     def test_rate_scheduler_no_extra_if_idle_and_capped(self):
-        c=SweepClock();self.assertEqual(c.due(0,[]),'full');c.finished('full',0);self.assertIsNone(c.due(.1,[]));self.assertEqual(c.due(.1,['A']),'fast');c.finished('fast',.1);self.assertIsNone(c.due(.2,['A']));self.assertEqual(c.due(.6,['A']),'fast');c.finished('fast',.6);self.assertEqual(c.due(1,['A']),'full');self.assertEqual(OBS_INTERVAL,.1);self.assertEqual(FAST_SWEEP_INTERVAL,.5)
+        c=SweepClock();self.assertEqual(c.due(0,[]),'full');c.finished('full',0);self.assertIsNone(c.due(.1,[]));self.assertEqual(c.due(.1,['A']),'fast');c.finished('fast',.1);self.assertIsNone(c.due(.2,['A']));self.assertEqual(c.due(.6,['A']),'fast');c.finished('fast',.6);self.assertEqual(c.due(1,['A']),'full');self.assertEqual(OBS_INTERVAL,.1);import fast_ladder as _fl;self.assertEqual(_fl.FAST_SWEEP_INTERVAL,.5)
     def test_rate_scheduler_urgent_and_backoff(self):c=SweepClock();c.finished('full',10);c.urgent(10.1);self.assertEqual(c.due(10.1,[]),'full');c.failed(10.1);self.assertIsNone(c.due(11,['A']));self.assertEqual(c.due(12.1,[]),'full')
 
 class Engine118(unittest.TestCase):

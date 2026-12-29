@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
 from strategy import *
 from bybit import ApiError, TransportError
 from fast_ladder import Watch
+from stall import STALL_ENABLED,stall_exit_due
 
 LOG=logging.getLogger('impulse')
 TERMINAL={'Filled','Cancelled','Rejected','Deactivated','PartiallyFilledCanceled','PartiallyFilledCancelled','PartillyFilledCancelled'}
@@ -963,6 +964,22 @@ class Engine:
     def negative_observed(self,t):
         last=t.get('negative_last_seen')
         return last is not None and 0<=time.monotonic()-last<=(HYBRID_MAX_SAMPLE_GAP if self.is_hybrid(t) else MAX_NEGATIVE_SAMPLE_GAP)
+    def stall_observe(self,t,q,cash,quote):
+        # Records the 'not moved' flag only; the exit itself goes through force_hybrid_exit.
+        if not STALL_ENABLED or t.get('stall_due') or t.get('timer_exit_links'):return
+        if dec(t.get('confirmed_floor'))>ZERO:return
+        try:
+            b,a=dec(quote.get('bid1Price')),dec(quote.get('ask1Price'))
+            if not (b>0 and a>=b and q>0):return
+            side=t['side'];touch=b if side=='Buy' else a
+            net=exit_net(q,side,cash,touch,dec(t.get('taker','.00055')))
+            if not net.is_finite():return
+        except (InvalidOperation,ValueError,TypeError):return
+        start=t.get('entered_ms')
+        if start is None:return
+        if stall_exit_due(start/1000,time.time(),None,net):
+            t['stall_due']=True;t['stall_net']=fmt(net);self.save()
+            LOG.info('STALL_DUE %s net=%s held_s=%.1f',t['symbol'],fmt(net),time.time()-start/1000)
     def observe_negative(self,t,q,cash,quote):
         # Continuous observed net loss. No timer across an unobserved gap.
         if not self.is_negative_timer(t) or t.get('timer_exit_links'):return
@@ -1961,6 +1978,11 @@ class Engine:
                 self.timer_exit(t,q);return
         cycle_target=V10_FINAL_TARGET if t.get('strategy_version',7)>=10 else (FINAL_TARGET if t.get('strategy_version',7)>=8 else TARGET)
         quote=getattr(self.api,'management_ticker',self.api.ticker)(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
+        if t.get('fixed_v124') and not t.get('timer_exit_links') and not t.get('hybrid_force_exit'):
+            self.stall_observe(t,q,cash,quote)
+            if t.get('stall_due') and dec(t.get('confirmed_floor'))<=ZERO:
+                LOG.info('STALL_EXIT %s net=%s',sym,t.get('stall_net'))
+                self.force_hybrid_exit(t,q);return
         if self.is_v114(t) and any(e.get('orderLinkId') in t.get('stop_links',[]) and e.get('side')!=t['side'] for e in ex) and not t.get('timer_exit_links'):
             self.force_hybrid_exit(t,q);return
         if self.is_negative_timer(t):
