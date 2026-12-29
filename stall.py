@@ -11,9 +11,9 @@ def _env_dec(name,default):
     except Exception:return D(default)
 
 STALL_ENABLED = os.environ.get('STALL_EXIT','1').strip()=='1'
-STALL_SECONDS = _env_dec('STALL_SECONDS','20')
+STALL_SECONDS = _env_dec('STALL_SECONDS','15')
 MIN_HOLD_SECONDS = _env_dec('STALL_MIN_HOLD','3')
-STALL_MIN_NET = _env_dec('STALL_MIN_NET','0.05')
+STALL_MIN_NET = _env_dec('STALL_MIN_NET','0')
 
 def stall_exit_due(fill_epoch, now, confirmed_floor, net_pnl,
                    stall_seconds=None, min_hold=None, min_net=None):

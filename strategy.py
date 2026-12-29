@@ -22,6 +22,11 @@ V124_CAPACITY=6
 # V12.4 profit ladder (absolute USDT net): +0.25 first, denser early steps, then +0.20
 V124_LEVELS=tuple(map(D,('.25','.40','.60','.80','1.00','1.20')))
 V124_STEP=D('.20')
+# After first rung (+0.25) is confirmed, loss floor is never below break-even net.
+V124_BE_FLOOR=D('0')
+# Burst limit for new V12.4 entries (wave control).
+V124_ENTRY_BURST_WINDOW=60
+V124_ENTRY_BURST_MAX=2
 GRID_LOSS_FLOOR=D('-50')
 GRID122_SIZES=tuple(map(D,('50','75','125')))
 GRID122_MOVES=tuple(map(D,('.015','.025')))

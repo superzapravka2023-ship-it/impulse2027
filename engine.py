@@ -96,7 +96,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return '6 слотов · $100 без доборов · Market Reduce Only '+fmt(V124_LOSS_FLOOR)+' · лестница +0,25 без потолка · без таймстопа'
+        return '6 слотов · $100 без доборов · Market Reduce Only '+fmt(V124_LOSS_FLOOR)+' · лестница +0,25 · BE после 1-й ступени · stall 15с · max 2 входа/60с · без таймстопа'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def save(self):self.store.save()
     def push(self,msg,kind=None):
@@ -429,6 +429,16 @@ class Engine:
     def enter(self,sig,retry=None):
         if self.hybrid_revision in (121,122,123,124) and time.time()<self.s.get("entry_quarantine",{}).get(sig.symbol,0):
             self.skip("Временная сверка тикера после неопределённого входа",sig);return
+        # Skip stale impulse before any API work (MAX_SIGNAL_AGE_SECONDS, default 8).
+        age=time.time()-sig.epoch
+        if age>self.max_age or age<-2:
+            self.skip('Устаревший сигнал',sig,f'age={age:.1f}s max={self.max_age:.0f}s');return
+        # V12.4 wave control: at most 2 new entries per 60 seconds.
+        if self.hybrid_revision==124 and retry is None:
+            now=time.time()
+            stamps=[x for x in self.s.get('entry_times',[]) if now-x<V124_ENTRY_BURST_WINDOW]
+            if len(stamps)>=V124_ENTRY_BURST_MAX:
+                self.skip(f'Лимит входов: не больше {V124_ENTRY_BURST_MAX} за {V124_ENTRY_BURST_WINDOW} с',sig,f'{len(stamps)} за окно');return
         if sig.symbol in self.s['trade']:
             self.skip('Позиция по тикеру уже существует',sig);return
         if len(self.s['trade'])>=self.capacity():
@@ -566,9 +576,14 @@ class Engine:
             start_req=time.monotonic()
             LOG.info('ENTRY_REQUEST %s signal_age_ms=%s',sig.symbol,int(1000*(time.time()-sig.epoch)))
             response=self.api.create(sig.symbol,sig.side,fmt(qty),link)
-            LOG.info('ENTRY_ACK %s request_ms=%s',sig.symbol,int(1000*(time.monotonic()-start_req)))
+            LOG.info('ENTRY_ACK %s request_ms=%s signal_age_ms=%s',sig.symbol,int(1000*(time.monotonic()-start_req)),int(1000*(time.time()-sig.epoch)))
             if response.get('orderId'):t['order_ids']={response['orderId']:link}
-            t['entry_state']='submitted';self.save()
+            t['entry_state']='submitted'
+            if self.hybrid_revision==124 and retry is None:
+                now=time.time()
+                stamps=[x for x in self.s.get('entry_times',[]) if now-x<V124_ENTRY_BURST_WINDOW]
+                stamps.append(now);self.s['entry_times']=stamps[-20:]
+            self.save()
         except ApiError as e:
             if e.code in (10001,110007,110012,110017,110021,110032,110044,110045,110051,110052,110053,110054,110055,110056,110057,110058,110059,110060,110089,110090):
                 # Explicit definitive rejection; there was no order creation.
@@ -1343,6 +1358,15 @@ class Engine:
         if t.get('grid_v121') and not t.get('grid_hard') and goal<=ZERO:
             t['risk_ready']=True;t['stop_state']='grid_wait';self.save();return False
         hard_floor=(dec(t.get('confirmed_floor')) if dec(t.get('confirmed_floor'))>ZERO else goal) if t.get('timer_only') and not self.is_hybrid(t) else cycle_loss_floor(t)
+        # V12.4: after first ladder rung (+0.25) is confirmed, never risk full loss floor again —
+        # hard floor rises at least to break-even (0 net after modeled fees/slip in protection_price).
+        if t.get('fixed_v124'):
+            conf=dec(t.get('confirmed_floor'))
+            if conf>=V124_LEVELS[0] or t.get('v124_be_armed'):
+                if not t.get('v124_be_armed'):
+                    t['v124_be_armed']=True
+                    LOG.info('V124_BE_ARMED %s confirmed_floor=%s → hard_floor>=%s',sym,fmt(conf),fmt(V124_BE_FLOOR))
+                hard_floor=max(hard_floor,V124_BE_FLOOR)
         floor=goal if goal>ZERO else hard_floor
         migrating=bool(t.get('loss_migration_pending')) and not t.get('timer_only')
         # Only the deliberate hard-floor migration may loosen a negative stop.

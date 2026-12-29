@@ -30,7 +30,7 @@ class Config:
         if os.getenv('RAILWAY_PROJECT_ID') and os.getenv('RAILWAY_VOLUME_MOUNT_PATH')!=self.directory:
             raise RuntimeError('Подключите Railway Volume к /data (DATA_DIR)')
         if os.getenv('BYBIT_MODE','DEMO').upper()!='DEMO':raise RuntimeError('Разрешён только режим DEMO')
-        self.max_age=float(os.getenv('MAX_SIGNAL_AGE_SECONDS','12'))
+        self.max_age=float(os.getenv('MAX_SIGNAL_AGE_SECONDS','8'))
         if not 2<=self.max_age<=60:raise RuntimeError('MAX_SIGNAL_AGE_SECONDS: 2–60')
 
 @dataclass(frozen=True)
