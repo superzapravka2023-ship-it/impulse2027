@@ -90,6 +90,11 @@ class Bybit:
         a=self.call('/v5/market/tickers',{'category':'linear','symbol':s}).get('list',[])
         if not a:raise ValueError('Нет котировки')
         return a[0]
+    def klines(self,s,interval='1',limit=20):
+        # Public market klines; list is newest-first per Bybit V5.
+        rows=self.call('/v5/market/kline',{'category':'linear','symbol':s,'interval':str(interval),'limit':str(limit)}).get('list')
+        if not isinstance(rows,list):raise TransportError('missing kline list')
+        return rows
     def public_ticker_universe(self):
         # Same documented DEMO market endpoint, independent background client.
         rows=self.call('/v5/market/tickers',{'category':'linear'}).get('list')

@@ -96,7 +96,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return 'FADE · 6 слотов · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→short / short→long · без stall · лестница +0,25 · BE'
+        return 'FADE · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→short / short→long · blacklist 6ч · BTC guard · лестница +0,25 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def fade_side(self,signal_side):
         """V12.4 FADE: signal LONG→SHORT, SHORT→LONG. Other revisions follow signal."""
@@ -435,6 +435,10 @@ class Engine:
             self.skip("Временная сверка тикера после неопределённого входа",sig);return
         # V12.4 FADE: trade opposite to signal direction.
         trade_side=self.fade_side(sig.side)
+        until=self.blacklist_until(sig.symbol)
+        if until>time.time():
+            left=max(0,until-time.time())
+            self.skip('Blacklist после стопа',sig,f'ещё {left/3600:.1f}ч');return
         # Skip stale impulse before any API work (MAX_SIGNAL_AGE_SECONDS, default 8).
         age=time.time()-sig.epoch
         if age>self.max_age or age<-2:
@@ -1976,13 +1980,18 @@ class Engine:
                 self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {str(self.negative_seconds(t))+' сек непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
             elif hard_stop:
                 migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
-                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
+                bl_note=''
+                if t.get('fixed_v124') or self.hybrid_revision==124:
+                    until=self.blacklist_add(sym)
+                    hrs=max(1,int((until-time.time())/3600+0.5))
+                    bl_note=f'\n🚫 Blacklist {hrs}ч — новые входы по тикеру закрыты'
+                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+bl_note,kind='stop')
             elif cash>=ZERO:
                 stage=dec(t.get('confirmed_floor'))
                 final=V10_FINAL_TARGET if v>=10 else (FINAL_TARGET if v>=8 else TARGET)
                 tp_fill=any(e.get('orderLinkId') in t.get('tp_links',[]) for e in exit_exec)
                 how='Ручное закрытие' if manual else (f'Финальный тейк {final:.2f}' if tp_fill and not result['protective_exit'] else (f'Защищённая ступень {stage:+.2f}' if result['protective_exit'] and stage>ZERO else ('Защитный выход: ступень не подтверждена' if result['protective_exit'] else 'Закрытие позиции')))
-                self.push(f"💰 TAKE · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='take')
+                self.push(f"💰 TAKE · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · DEMO\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+self.take_pnl_footer(),kind='take')
             else:
                 self.push(f"ℹ️ Закрыта {sym} {direction}: PnL {cash:+.4f} USDT; не классический стоп {fmt(cycle_loss_floor(t))}; manual={manual} protective={result['protective_exit']} floor={t.get('floor_goal')}")
             return
@@ -2095,6 +2104,7 @@ class Engine:
             self.place_tp(t,q,target)
         self.save()
     def tick(self,priority=(),fast_only=False):
+        if not fast_only:self.btc_guard_check()
         if fast_only and (not priority or not self.ready or self.s.get('recovery') or self.timer_boot_pending or self.s.get('v9_migration_pending') or time.monotonic()<getattr(self.api,'blocked_until',0)):return
         serial=self.fault_serial
         try:ok=self.refresh()
@@ -2174,6 +2184,98 @@ class Engine:
             n=len(rows);values=[dec(x['pnl']) for x in rows];wins=sum(v>ZERO for v in values);losses=sum(v<ZERO for v in values);flat=n-wins-losses
             lines.append(f'{label}: {sum(values,ZERO):+.2f} USDT\n  Сделок {n} · 🟢 {wins} · 🔴 {losses}'+(f' · ⚪ {flat}' if flat else ''))
         return '\n\n'.join(lines)
+
+    def period_pnl_since(self,start_ts,now=None):
+        now=time.time() if now is None else now
+        total=ZERO
+        for x in self.s.get('closed') or []:
+            try:
+                if x.get('closed_at') is None:continue
+                ts=float(x['closed_at'])
+                if start_ts is not None and ts<start_ts:continue
+                if ts>now:continue
+                total+=dec(x['pnl'])
+            except (TypeError,ValueError,InvalidOperation,KeyError):continue
+        return total
+
+    def take_pnl_footer(self):
+        now=time.time()
+        midnight=datetime.fromtimestamp(now,MINSK).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+        day=self.period_pnl_since(midnight,now)
+        week=self.period_pnl_since(now-7*86400,now)
+        dcol='🟢' if day>0 else '🔴' if day<0 else '⚪'
+        wcol='🟢' if week>0 else '🔴' if week<0 else '⚪'
+        return (f"\n━━━━━━━━━━━━━━\n"
+                f"📊 P&L СЕЙЧАС\n"
+                f"{dcol} Сутки:  {day:+.2f} USDT\n"
+                f"{wcol} Неделя: {week:+.2f} USDT")
+
+    def blacklist_until(self,symbol):
+        bl=self.s.get('blacklist') or {}
+        until=bl.get(symbol)
+        try:return float(until) if until is not None else 0.
+        except (TypeError,ValueError):return 0.
+
+    def blacklist_add(self,symbol,seconds=None):
+        seconds=V124_BLACKLIST_SECONDS if seconds is None else seconds
+        until=time.time()+float(seconds)
+        self.s.setdefault('blacklist',{})[symbol]=until
+        self.save()
+        LOG.info('BLACKLIST %s hours=%.1f',symbol,float(seconds)/3600)
+        return until
+
+    def btc_move_pct_15m(self):
+        rows=self.api.klines(BTC_GUARD_SYMBOL,'1',20)
+        need=int(BTC_GUARD_WINDOW_MIN)
+        if not isinstance(rows,list) or len(rows)<need:return None
+        try:
+            latest_close=dec(rows[0][4])
+            open_15=dec(rows[need-1][1])
+            if open_15<=0 or latest_close<=0:return None
+            return (latest_close-open_15)/open_15*D(100)
+        except (IndexError,TypeError,InvalidOperation,ValueError):return None
+
+    def btc_guard_check(self):
+        if self.hybrid_revision!=124:return
+        now=time.time()
+        last=float(self.s.get('btc_guard_checked_at') or 0)
+        if now-last<float(BTC_GUARD_CHECK_SECONDS):return
+        self.s['btc_guard_checked_at']=now
+        try:move=self.btc_move_pct_15m()
+        except Exception as e:
+            LOG.warning('BTC_GUARD check failed: %s',type(e).__name__);self.save();return
+        if move is None:self.save();return
+        guard=self.s.get('btc_guard') or {}
+        abs_move=abs(move)
+        direction='LONG' if move>0 else 'SHORT'
+        if abs_move>=BTC_GUARD_MOVE_PCT and not guard.get('active'):
+            auto=bool(self.s.get('enabled'))
+            self.s['btc_guard']=dict(active=True,since=now,move=fmt(move),direction=direction,auto_paused=auto)
+            if auto:
+                self.s['enabled']=False
+                self.push(
+                    f"⏸ BTC GUARD · пауза торговли\n━━━━━━━━━━━━━━\n"
+                    f"BTCUSDT за {BTC_GUARD_WINDOW_MIN} мин: {move:+.2f}% ({direction})\n"
+                    f"Порог: ±{BTC_GUARD_MOVE_PCT}%\n"
+                    f"Новые входы остановлены. Открытые позиции обслуживаются.\n"
+                    f"Авто-старт, когда движение успокоится (< ±{BTC_GUARD_CALM_PCT}%)."
+                )
+            else:
+                self.push(f"⚠️ BTC GUARD · аномалия (торговля уже на паузе)\nBTCUSDT {move:+.2f}% за {BTC_GUARD_WINDOW_MIN} мин")
+            LOG.info('BTC_GUARD ON move=%s auto_paused=%s',fmt(move),auto)
+        elif guard.get('active') and abs_move<=BTC_GUARD_CALM_PCT:
+            auto=bool(guard.get('auto_paused'))
+            self.s['btc_guard']=dict(active=False,since=0,move=fmt(move),direction='',auto_paused=False)
+            if auto and not self.s.get('recovery'):
+                self.s['enabled']=True
+                self.push(
+                    f"▶️ BTC GUARD · торговля возобновлена\n━━━━━━━━━━━━━━\n"
+                    f"BTCUSDT успокоился: {move:+.2f}% за {BTC_GUARD_WINDOW_MIN} мин\n"
+                    f"Новые входы снова разрешены."
+                )
+            LOG.info('BTC_GUARD OFF move=%s resumed=%s',fmt(move),auto)
+        self.save()
+
     def position_protection_text(self,t):
         if not t:return 'Стоп: сторонняя позиция'
         if t.get('grid_v121') and not t.get('grid_hard') and dec(t.get('floor_goal'))<=ZERO:return 'Сетка: без отрицательного стопа до третьего уровня · объём '+fmt(dec(t.get('grid_scale'))*100)+' USDT'

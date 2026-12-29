@@ -20,7 +20,7 @@ V124_LOSS_FLOOR=D('-5.00') # FADE experiment: fixed -5 per trade, counter-impuls
 V124_LOSS_FLOOR_LEGACY=D('-.75') # older open cycles
 V124_LOSS_FLOOR_PREV=D('-1.00') # previous floors still valid for open cycles
 V124_LOSS_FLOOR_TIGHT=D('-.35') # prior tight-stop experiment
-V124_CAPACITY=6
+V124_CAPACITY=3
 # V12.4 profit ladder (absolute USDT net): +0.25 first, denser early steps, then +0.20
 V124_LEVELS=tuple(map(D,('.25','.40','.60','.80','1.00','1.20')))
 V124_STEP=D('.20')
@@ -29,6 +29,12 @@ V124_BE_FLOOR=D('0')
 # Burst limit for new V12.4 entries (wave control).
 V124_ENTRY_BURST_WINDOW=60
 V124_ENTRY_BURST_MAX=2
+V124_BLACKLIST_SECONDS=6*3600  # 6h after hard stop-loss
+BTC_GUARD_SYMBOL='BTCUSDT'
+BTC_GUARD_WINDOW_MIN=15
+BTC_GUARD_MOVE_PCT=D('1.5')  # |move| over window triggers pause
+BTC_GUARD_CALM_PCT=D('0.6')  # below this → auto resume
+BTC_GUARD_CHECK_SECONDS=30
 GRID_LOSS_FLOOR=D('-50')
 GRID122_SIZES=tuple(map(D,('50','75','125')))
 GRID122_MOVES=tuple(map(D,('.015','.025')))
