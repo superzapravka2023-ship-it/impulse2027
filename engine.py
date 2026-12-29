@@ -96,7 +96,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return '6 слотов · $100 без доборов · Market Reduce Only '+fmt(V124_LOSS_FLOOR)+' · лестница +0,25 · BE после 1-й ступени · stall 15с · max 2 входа/60с · без таймстопа'
+        return '6 слотов · $100 · парашют '+fmt(V124_LOSS_FLOOR)+' · выход без импульса (stall) · лестница +0,25 · BE · max 2 входа/60с'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def save(self):self.store.save()
     def push(self,msg,kind=None):
@@ -980,9 +980,10 @@ class Engine:
         last=t.get('negative_last_seen')
         return last is not None and 0<=time.monotonic()-last<=(HYBRID_MAX_SAMPLE_GAP if self.is_hybrid(t) else MAX_NEGATIVE_SAMPLE_GAP)
     def stall_observe(self,t,q,cash,quote):
-        # Records the 'not moved' flag only; the exit itself goes through force_hybrid_exit.
+        # Primary V12.4 exit: no impulse → market close (not the catastrophe -5 stop).
         if not STALL_ENABLED or t.get('stall_due') or t.get('timer_exit_links'):return
-        if dec(t.get('confirmed_floor'))>ZERO:return
+        conf=dec(t.get('confirmed_floor'))
+        if conf>ZERO:return  # impulse active, ladder owns it
         try:
             b,a=dec(quote.get('bid1Price')),dec(quote.get('ask1Price'))
             if not (b>0 and a>=b and q>0):return
@@ -992,9 +993,10 @@ class Engine:
         except (InvalidOperation,ValueError,TypeError):return
         start=t.get('entered_ms')
         if start is None:return
-        if stall_exit_due(start/1000,time.time(),None,net):
+        if stall_exit_due(start/1000,time.time(),conf,net):
             t['stall_due']=True;t['stall_net']=fmt(net);self.save()
-            LOG.info('STALL_DUE %s net=%s held_s=%.1f',t['symbol'],fmt(net),time.time()-start/1000)
+            held=time.time()-start/1000
+            LOG.info('STALL_DUE no_impulse %s net=%s held_s=%.1f',t['symbol'],fmt(net),held)
     def observe_negative(self,t,q,cash,quote):
         # Continuous observed net loss. No timer across an unobserved gap.
         if not self.is_negative_timer(t) or t.get('timer_exit_links'):return
@@ -2024,7 +2026,7 @@ class Engine:
         if t.get('fixed_v124') and not t.get('timer_exit_links') and not t.get('hybrid_force_exit'):
             self.stall_observe(t,q,cash,quote)
             if t.get('stall_due') and dec(t.get('confirmed_floor'))<=ZERO:
-                LOG.info('STALL_EXIT %s net=%s',sym,t.get('stall_net'))
+                LOG.info('STALL_EXIT no_impulse %s net=%s',sym,t.get('stall_net'))
                 self.force_hybrid_exit(t,q);return
         if self.is_v114(t) and any(e.get('orderLinkId') in t.get('stop_links',[]) and e.get('side')!=t['side'] for e in ex) and not t.get('timer_exit_links'):
             self.force_hybrid_exit(t,q);return

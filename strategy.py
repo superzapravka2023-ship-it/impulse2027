@@ -16,8 +16,9 @@ V117_LOSS_FLOOR=D('-1.20')
 V118_LOSS_FLOOR=D('-6.00')
 V119_LOSS_FLOOR=D('-1.30')
 V120_LOSS_FLOOR=D('-2.50')
-V124_LOSS_FLOOR=D('-1.00') # widened from -0.75: air for fees + micro noise
-V124_LOSS_FLOOR_LEGACY=D('-.75') # open cycles opened before the widen keep this
+V124_LOSS_FLOOR=D('-5.00') # catastrophe parachute only; primary exit is stall (no impulse)
+V124_LOSS_FLOOR_LEGACY=D('-.75') # older open cycles
+V124_LOSS_FLOOR_PREV=D('-1.00') # previous working stop, still valid for open cycles
 V124_CAPACITY=6
 # V12.4 profit ladder (absolute USDT net): +0.25 first, denser early steps, then +0.20
 V124_LEVELS=tuple(map(D,('.25','.40','.60','.80','1.00','1.20')))
@@ -79,7 +80,7 @@ def cycle_loss_floor(trade):
     # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
     if trade.get("fixed_v124") is True:
-        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120","grid_v121","grid_v122","grid_v123","timer_only","avg_link")) or floor not in (V124_LOSS_FLOOR,V124_LOSS_FLOOR_LEGACY):raise ValueError("Некорректный стоп V12.4")
+        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120","grid_v121","grid_v122","grid_v123","timer_only","avg_link")) or floor not in (V124_LOSS_FLOOR,V124_LOSS_FLOOR_PREV,V124_LOSS_FLOOR_LEGACY):raise ValueError("Некорректный стоп V12.4")
         return floor
     if trade.get("grid_v123") is True:
         if trade.get("grid_v121") is not True or trade.get("grid_v122") or trade.get("fixed_v115") is not True or floor!=GRID123_LOSS_FLOOR or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120")):raise ValueError("Некорректная сетка V12.3")

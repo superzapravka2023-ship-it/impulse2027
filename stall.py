@@ -1,7 +1,12 @@
-"""No-movement exit: close a V12.4 cycle at market if it never reached a confirmed
-profit floor within STALL_SECONDS and its net PnL is still below STALL_MIN_NET.
-A cycle with a confirmed ladder floor is never stalled: the ladder owns it.
-Tunable by environment variables on Railway (no code change needed).
+"""Primary exit for V12.4: no impulse → market close.
+
+Not a blind timer. After an observation window, if there is still no confirmed
+ladder rung and net PnL never reached the "impulse started" threshold, exit.
+
+A confirmed ladder floor (>0) means impulse is active — stall never fires.
+Catastrophe exchange stop (-5) is separate and only for bot/API failure.
+
+Tunable by Railway env vars.
 """
 import os
 from decimal import Decimal as D
@@ -11,19 +16,31 @@ def _env_dec(name,default):
     except Exception:return D(default)
 
 STALL_ENABLED = os.environ.get('STALL_EXIT','1').strip()=='1'
-STALL_SECONDS = _env_dec('STALL_SECONDS','15')
+# Observation window: enough to see if impulse developed, not a forced exit clock.
+STALL_SECONDS = _env_dec('STALL_SECONDS','12')
 MIN_HOLD_SECONDS = _env_dec('STALL_MIN_HOLD','3')
-STALL_MIN_NET = _env_dec('STALL_MIN_NET','0')
+# Net must reach this to count as "impulse started" (toward first rung +0.25).
+STALL_MIN_NET = _env_dec('STALL_MIN_NET','0.10')
+# Early cut: clearly no impulse (deep red) — do not wait full window.
+STALL_ADVERSE_NET = _env_dec('STALL_ADVERSE_NET','-0.35')
 
 def stall_exit_due(fill_epoch, now, confirmed_floor, net_pnl,
-                   stall_seconds=None, min_hold=None, min_net=None):
-    """True when the position should be closed at market by the stall rule."""
+                   stall_seconds=None, min_hold=None, min_net=None, adverse_net=None):
+    """True when the position should be closed: no impulse after observation."""
     stall_seconds=STALL_SECONDS if stall_seconds is None else stall_seconds
     min_hold=MIN_HOLD_SECONDS if min_hold is None else min_hold
     min_net=STALL_MIN_NET if min_net is None else min_net
+    adverse_net=STALL_ADVERSE_NET if adverse_net is None else adverse_net
     if confirmed_floor is not None and D(str(confirmed_floor))>0:
-        return False
+        return False  # ladder owns the trade
     held=now-fill_epoch
-    if held<min_hold or held<stall_seconds:
+    if held<min_hold:
         return False
-    return D(str(net_pnl))<min_net
+    net=D(str(net_pnl))
+    # Early: already deep red and no rung — impulse failed fast
+    if net<=adverse_net:
+        return True
+    # Full window: still no meaningful green / no path to first rung
+    if held<stall_seconds:
+        return False
+    return net<min_net
