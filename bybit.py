@@ -127,7 +127,7 @@ class Bybit:
     def create(self,s,side,qty,link,price=None,reduce=False):
         p={'category':'linear','symbol':s,'side':side,'qty':str(qty),'orderLinkId':link,
            'positionIdx':0,'reduceOnly':reduce,'orderType':'Market' if price is None else 'Limit'}
-        p.update({'timeInForce':'IOC','slippageToleranceType':'Percent','slippageTolerance':'0.10'} if price is None else
+        p.update({'timeInForce':'IOC'} if price is None else
                  {'timeInForce':'PostOnly','price':str(price)})
         return self.call('/v5/order/create',p,True)
     def grid_limit(self,s,side,qty,link,price):
