@@ -500,7 +500,7 @@ class Engine:
         if ins.get('isPreListing') or str(ins.get('innovation','0'))=='1':
             raise ValueError('Pre-market / Innovation исключены')
         maker,taker,verified=self.api.fee(sig.symbol)
-        if verified and (maker>D('.0002') or taker>D('.00055')):
+        if verified and (maker>D('.0005') or taker>D('.001')):
             raise ValueError('Комиссия выше стандартной, исключён')
         if maker<ZERO:maker=ZERO
         qdata=ins['lotSizeFilter'];tick=dec(ins['priceFilter']['tickSize'])
