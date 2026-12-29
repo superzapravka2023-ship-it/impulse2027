@@ -2,7 +2,7 @@
 import threading,time,logging
 from dataclasses import dataclass
 from decimal import InvalidOperation
-from strategy import hybrid_lock,grid_lock,V113_LEVELS,dec,ZERO
+from strategy import hybrid_lock,grid_lock,V113_LEVELS,V124_LEVELS,V124_STEP,dec,ZERO
 LOG=logging.getLogger('impulse')
 import os
 def _f(name,default):
@@ -29,6 +29,7 @@ class Watch:
     confirmed:str
     pending:bool=False
     grid_scale:str=""
+    v124:bool=False
 
 class FastLadder:
     def __init__(self,feed,mono=time.monotonic):
@@ -47,7 +48,12 @@ class FastLadder:
             if not quote:continue
             try:
                 if not 0<=int(quote.get('_quote_age_ms',999999))<=MAX_FAST_QUOTE_AGE_MS or not -250<=int(quote.get('_source_age_ms',999999))<=MAX_FAST_QUOTE_AGE_MS:continue
-                goal=grid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],w.grid_scale) if w.grid_scale else hybrid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],V113_LEVELS)
+                if w.v124:
+                    goal=grid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],'1',V124_LEVELS,V124_STEP)
+                elif w.grid_scale:
+                    goal=grid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],w.grid_scale)
+                else:
+                    goal=hybrid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],V113_LEVELS)
                 if (goal>ZERO and goal>dec(w.confirmed) and goal>=dec(w.goal)) or w.pending:
                     hints[w.symbol]=(w.cycle,now,goal)
             except (ValueError,TypeError,KeyError,InvalidOperation):continue

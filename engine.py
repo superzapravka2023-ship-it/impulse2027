@@ -96,7 +96,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return '6 слотов · $100 без доборов · Market Reduce Only '+fmt(V124_LOSS_FLOOR)+' · лестница +0,30 без потолка · без таймстопа'
+        return '6 слотов · $100 без доборов · Market Reduce Only '+fmt(V124_LOSS_FLOOR)+' · лестница +0,25 без потолка · без таймстопа'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def save(self):self.store.save()
     def push(self,msg,kind=None):
@@ -1248,7 +1248,7 @@ class Engine:
         if not all(v.is_finite() for v in (bid,ask,last)) or not (0<bid<=ask and last>0):return ZERO
         if t.get('strategy_version',7)<8:return ZERO
         side=t['side'];taker=dec(t.get('taker','.00055'));tick=dec(t['tick'])
-        if t.get('fixed_v124'):return grid_lock(q,side,cash,taker,tick,bid,ask,last,D(1))
+        if t.get('fixed_v124'):return grid_lock(q,side,cash,taker,tick,bid,ask,last,D(1),V124_LEVELS,V124_STEP)
         if t.get('grid_v121'):return grid_lock(q,side,cash,taker,tick,bid,ask,last,t.get('grid_scale','0'))
         if self.is_v115(t):return hybrid_lock(q,side,cash,taker,tick,bid,ask,last,V113_LEVELS)
         if self.is_hybrid(t):return hybrid_lock(q,side,cash,taker,tick,bid,ask,last,V113_LEVELS if self.is_v113(t) else HYBRID_LEVELS)
@@ -1262,7 +1262,7 @@ class Engine:
         for sym,t in self.s['trade'].items():
             if not self.is_v115(t) or not t.get('risk_ready') or not t.get('open_notified') or (not t.get('grid_v121') and (not t.get('v9_stop_confirmed') or t.get('stop_state')!='live')) or t.get('stop_exit_pending') or t.get('timer_exit_pending') or t.get('cash') is None:continue
             if dec(t.get('last_q'))<=ZERO:continue
-            out.append(Watch(sym,t['base'],t['side'],t['last_q'],t['cash'],t.get('taker','.00055'),t['tick'],t.get('floor_goal','0'),t.get('confirmed_floor','0'),bool(t.get('v118_amend_pending') and time.time()-t['v118_amend_pending'].get('sent_at',0)<12),'1' if t.get('fixed_v124') else t.get('grid_scale','') if t.get('grid_v121') else ''))
+            out.append(Watch(sym,t['base'],t['side'],t['last_q'],t['cash'],t.get('taker','.00055'),t['tick'],t.get('floor_goal','0'),t.get('confirmed_floor','0'),bool(t.get('v118_amend_pending') and time.time()-t['v118_amend_pending'].get('sent_at',0)<12),'1' if t.get('fixed_v124') else t.get('grid_scale','') if t.get('grid_v121') else '',bool(t.get('fixed_v124'))))
         return tuple(out)
     def fast_priority(self,feed):
         # Read-only wake hints, never submit anything here. The owner thread

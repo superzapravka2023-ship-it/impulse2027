@@ -16,8 +16,12 @@ V117_LOSS_FLOOR=D('-1.20')
 V118_LOSS_FLOOR=D('-6.00')
 V119_LOSS_FLOOR=D('-1.30')
 V120_LOSS_FLOOR=D('-2.50')
-V124_LOSS_FLOOR=D('-.75') # selected after scenario sweep
+V124_LOSS_FLOOR=D('-1.00') # widened from -0.75: air for fees + micro noise
+V124_LOSS_FLOOR_LEGACY=D('-.75') # open cycles opened before the widen keep this
 V124_CAPACITY=6
+# V12.4 profit ladder (absolute USDT net): +0.25 first, denser early steps, then +0.20
+V124_LEVELS=tuple(map(D,('.25','.40','.60','.80','1.00','1.20')))
+V124_STEP=D('.20')
 GRID_LOSS_FLOOR=D('-50')
 GRID122_SIZES=tuple(map(D,('50','75','125')))
 GRID122_MOVES=tuple(map(D,('.015','.025')))
@@ -70,7 +74,7 @@ def cycle_loss_floor(trade):
     # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
     if trade.get("fixed_v124") is True:
-        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120","grid_v121","grid_v122","grid_v123","timer_only","avg_link")) or floor!=V124_LOSS_FLOOR:raise ValueError("Некорректный стоп V12.4")
+        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120","grid_v121","grid_v122","grid_v123","timer_only","avg_link")) or floor not in (V124_LOSS_FLOOR,V124_LOSS_FLOOR_LEGACY):raise ValueError("Некорректный стоп V12.4")
         return floor
     if trade.get("grid_v123") is True:
         if trade.get("grid_v121") is not True or trade.get("grid_v122") or trade.get("fixed_v115") is not True or floor!=GRID123_LOSS_FLOOR or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120")):raise ValueError("Некорректная сетка V12.3")
@@ -252,11 +256,14 @@ def hybrid_lock(qty,side,cash,taker,tick,bid,ask,last,levels=HYBRID_LEVELS):
             if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),HYBRID_GAP,HYBRID_CUSHION)==candidate:return candidate
     return eligible_lock(q,side,c,f,k,b,a,l,levels,HYBRID_GAP,HYBRID_CUSHION)
 
-def grid_lock(qty,side,cash,taker,tick,bid,ask,last,scale):
+def grid_lock(qty,side,cash,taker,tick,bid,ask,last,scale,base_levels=None,step=None):
     # Scale protection from executed nominal, not intended order amounts.
+    # base_levels/step override GRID_LEVELS for dedicated cohorts (V12.4).
     q,c,f,k,b,a,l,z=map(dec,(qty,cash,taker,tick,bid,ask,last,scale))
     if not (q>0 and z>0 and k>0 and 0<b<=a and l>0):return ZERO
-    levels=tuple(x*z for x in GRID_LEVELS);gap=D('.05')*z;cushion=D('.04')*z;step=D('.20')*z
+    src=base_levels if base_levels is not None else GRID_LEVELS
+    step_unit=dec(step) if step is not None else D('.20')
+    levels=tuple(x*z for x in src);gap=D('.05')*z;cushion=D('.04')*z;step=step_unit*z
     touch=b if side=='Buy' else a;slip=1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP
     boundary=floor_step(min(b,l)-k,k) if side=='Buy' else ceil_step(max(a,l)+k,k)
     if boundary<=0:return ZERO
