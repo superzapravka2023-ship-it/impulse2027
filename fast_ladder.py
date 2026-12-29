@@ -2,7 +2,7 @@
 import threading,time,logging
 from dataclasses import dataclass
 from decimal import InvalidOperation
-from strategy import hybrid_lock,V113_LEVELS,dec,ZERO
+from strategy import hybrid_lock,grid_lock,V113_LEVELS,dec,ZERO
 LOG=logging.getLogger('impulse')
 OBS_INTERVAL=.10
 HINT_MAX_AGE=.25
@@ -22,6 +22,7 @@ class Watch:
     goal:str
     confirmed:str
     pending:bool=False
+    grid_scale:str=""
 
 class FastLadder:
     def __init__(self,feed,mono=time.monotonic):
@@ -40,7 +41,7 @@ class FastLadder:
             if not quote:continue
             try:
                 if not 0<=int(quote.get('_quote_age_ms',999999))<=MAX_FAST_QUOTE_AGE_MS or not -250<=int(quote.get('_source_age_ms',999999))<=MAX_FAST_QUOTE_AGE_MS:continue
-                goal=hybrid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],V113_LEVELS)
+                goal=grid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],w.grid_scale) if w.grid_scale else hybrid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],V113_LEVELS)
                 if (goal>ZERO and goal>dec(w.confirmed) and goal>=dec(w.goal)) or w.pending:
                     hints[w.symbol]=(w.cycle,now,goal)
             except (ValueError,TypeError,KeyError,InvalidOperation):continue

@@ -116,6 +116,8 @@ class Bybit:
         p.update({'timeInForce':'IOC','slippageToleranceType':'Percent','slippageTolerance':'0.10'} if price is None else
                  {'timeInForce':'PostOnly','price':str(price)})
         return self.call('/v5/order/create',p,True)
+    def grid_limit(self,s,side,qty,link,price):
+        return self.call("/v5/order/create",dict(category="linear",symbol=s,side=side,qty=qty,orderLinkId=link,positionIdx=0,reduceOnly=False,orderType="Limit",timeInForce="GTC",price=price),True)
     def protective_stop(self,s,side,qty,link,trigger):
         # Conditional market order, exchange-hosted; slippageTolerance is unsupported on conditional orders.
         # Both flags are required to protect against reversal if the TP races the stop.

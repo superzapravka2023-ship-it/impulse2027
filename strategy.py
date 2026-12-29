@@ -16,6 +16,17 @@ V117_LOSS_FLOOR=D('-1.20')
 V118_LOSS_FLOOR=D('-6.00')
 V119_LOSS_FLOOR=D('-1.30')
 V120_LOSS_FLOOR=D('-2.50')
+GRID_LOSS_FLOOR=D('-50')
+GRID122_SIZES=tuple(map(D,('50','75','125')))
+GRID122_MOVES=tuple(map(D,('.015','.025')))
+GRID122_LOSS_FLOOR=D('-10')
+GRID122_CAPACITY=3
+GRID123_SIZES=tuple(map(D,('100','200','300')))
+GRID123_MOVES=GRID122_MOVES
+GRID123_LOSS_FLOOR=D('-20')
+GRID123_CAPACITY=3
+GRID_LEVELS=tuple(map(D,('.30','.60','.80','.95','1','1.10','1.20','1.40')))
+GRID_ADDS=((D('200'),D('.03')),(D('400'),D('.05')))
 V117_DUPLICATE_SECONDS=3
 V117_CIRCLES=(1,2,3)
 HYBRID_GAP=D('.10')
@@ -56,6 +67,15 @@ def dec(v):
 def cycle_loss_floor(trade):
     # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
+    if trade.get("grid_v123") is True:
+        if trade.get("grid_v121") is not True or trade.get("grid_v122") or trade.get("fixed_v115") is not True or floor!=GRID123_LOSS_FLOOR or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120")):raise ValueError("Некорректная сетка V12.3")
+        return floor
+    if trade.get("grid_v122") is True:
+        if trade.get("grid_v121") is not True or trade.get("fixed_v115") is not True or floor!=GRID122_LOSS_FLOOR or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120")):raise ValueError("Некорректная сетка V12.2")
+        return floor
+    if trade.get("grid_v121") is True:
+        if trade.get("fixed_v115") is not True or floor!=GRID_LOSS_FLOOR or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120")):raise ValueError("Некорректная сетка V12.1")
+        return floor
     if trade.get("fixed_v120") is True:
         if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119")) or floor!=V120_LOSS_FLOOR:raise ValueError("Некорректный стоп V12.0")
         return floor
@@ -226,3 +246,24 @@ def hybrid_lock(qty,side,cash,taker,tick,bid,ask,last,levels=HYBRID_LEVELS):
             candidate-=HYBRID_STEP
             if eligible_lock(q,side,c,f,k,b,a,l,(candidate,),HYBRID_GAP,HYBRID_CUSHION)==candidate:return candidate
     return eligible_lock(q,side,c,f,k,b,a,l,levels,HYBRID_GAP,HYBRID_CUSHION)
+
+def grid_lock(qty,side,cash,taker,tick,bid,ask,last,scale):
+    # Scale protection from executed nominal, not intended order amounts.
+    q,c,f,k,b,a,l,z=map(dec,(qty,cash,taker,tick,bid,ask,last,scale))
+    if not (q>0 and z>0 and k>0 and 0<b<=a and l>0):return ZERO
+    levels=tuple(x*z for x in GRID_LEVELS);gap=D('.05')*z;cushion=D('.04')*z;step=D('.20')*z
+    touch=b if side=='Buy' else a;slip=1-STOP_SLIP if side=='Buy' else 1+STOP_SLIP
+    boundary=floor_step(min(b,l)-k,k) if side=='Buy' else ceil_step(max(a,l)+k,k)
+    if boundary<=0:return ZERO
+    cap=min(exit_net(q,side,c,touch,f)-gap,exit_net(q,side,c,touch*slip,f)-cushion,exit_net(q,side,c,boundary*slip,f))
+    if cap>=levels[-1]:
+        candidate=levels[-1]+floor_step(cap-levels[-1],step)
+        for x in (candidate,candidate-step):
+            if x>=levels[-1] and eligible_lock(q,side,c,f,k,b,a,l,(x,),gap,cushion)==x:return x
+    return eligible_lock(q,side,c,f,k,b,a,l,levels,gap,cushion)
+
+def grid_policy(trade):
+    # Cohort parameters are immutable across upgrades; old V12.1 untouched.
+    if trade.get('grid_v123'):return GRID123_SIZES,GRID123_MOVES
+    if trade.get('grid_v122'):return GRID122_SIZES,GRID122_MOVES
+    return (D(100),GRID_ADDS[0][0],GRID_ADDS[1][0]),(GRID_ADDS[0][1],GRID_ADDS[1][1])
