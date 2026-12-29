@@ -1303,6 +1303,16 @@ class Engine:
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'));last=dec(quote.get('lastPrice'))
         if not (bid>0 and ask>=bid and last>0):
             return bool(t.get('stop_exit_pending'))
+        # Fresh DEMO fills can reject ReduceOnly for ~1s; wait before first stop.
+        if not t.get('stop_link') and not t.get('v9_stop_confirmed') and not t.get('stop_exit_pending'):
+            confirmed_at=t.get('entry_confirmed_at')
+            if confirmed_at and time.time()-confirmed_at<1.0:
+                return True
+            rejects=t.get('explicit_reduce_rejects') or {}
+            if rejects:
+                latest=max((float(r.get('time',0)) for r in rejects.values()),default=0)
+                if time.time()-latest<2.0:
+                    return True
         tick=dec(t['tick']);taker=dec(t.get('taker','.00055'))
         # Positive goal is separate from initial loss protection so the
         # original averaging logic remains enabled until a profit lock.
@@ -1528,10 +1538,19 @@ class Engine:
             self.save()
         except ApiError as e:
             if e.code==110017:
+                # Common race on DEMO right after fill: position not yet
+                # reducible or size briefly mismatches. Do NOT emergency-pause
+                # the whole bot on the first rejects — resync size and retry.
                 t.setdefault('explicit_reduce_rejects',{})[link]=dict(code=e.code,time=time.time())
                 t['reduce_reject_count']=t.get('reduce_reject_count',0)+1
+                t['stop_link']=None;t['stop_state']='terminal'
+                t['size_resync_needed']=True
                 self.save()
-                self.trade_stop(t,f'{sym}: защитный ReduceOnly отклонён (110017); проверяю актуальный объём и отсутствие ордера.')
+                LOG.warning('REDUCE_REJECT 110017 %s count=%s market=%s qty=%s',sym,t['reduce_reject_count'],market,fmt(q))
+                if t['reduce_reject_count']>=3:
+                    self.trade_stop(t,f'{sym}: три отказа ReduceOnly 110017; требуется проверка позиции на Bybit.',False)
+                else:
+                    self.warn('reduce-reject:'+sym,f'{sym}: ReduceOnly 110017 (попытка {t["reduce_reject_count"]}/3); сверка объёма, повтор без паузы.',15)
             elif not market and e.code in (110092,110093):
                 # Definitive invalid trigger direction: no exchange order created.
                 t['links'].remove(link);t['stop_links'].remove(link);t['stop_link']=None
@@ -1955,7 +1974,7 @@ class Engine:
                 t['taker']=fmt(observed);self.save();LOG.info('FIXED_TAKER_OBSERVED %s rate=%s',sym,fmt(observed))
         if not t['open_notified']:
             if not t['fee_verified']:self.warn('fee:'+sym,f'{sym}: тариф maker не подтверждён API DEMO, расчёт по 0,02%; фактические комиссии будут в статистике.',silent=True)
-            t['open_notified']=True;t['entry_state']='filled'
+            t['open_notified']=True;t['entry_state']='filled';t['entry_confirmed_at']=time.time()
             stamps=[int(x['execTime']) for x in entry_fills if x.get('execTime')]
             LOG.info('ENTRY_CONFIRMED %s from_signal_ms=%s fill_to_observed_ms=%s',sym,int(1000*(time.time()-t.get('signal_epoch',time.time()))),int(time.time()*1000)-min(stamps) if stamps else 'n/a')
             if t.get('is_retry'):self.s['retry_counts']['filled']+=1
