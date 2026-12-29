@@ -102,6 +102,8 @@ class Engine:
         """V12.4 FADE: signal LONG→SHORT, SHORT→LONG. Other revisions follow signal."""
         if self.hybrid_revision!=124:return signal_side
         return 'Sell' if signal_side=='Buy' else 'Buy'
+    def mode_label(self):
+        return getattr(self,'trading_mode',None) or getattr(self.api,'mode','DEMO')
     def save(self):self.store.save()
     def push(self,msg,kind=None):
         # Only confirmed trade events are unsolicited Telegram messages.
@@ -435,10 +437,9 @@ class Engine:
             self.skip("Временная сверка тикера после неопределённого входа",sig);return
         # V12.4 FADE: trade opposite to signal direction.
         trade_side=self.fade_side(sig.side)
-        until=self.blacklist_until(sig.symbol)
-        if until>time.time():
-            left=max(0,until-time.time())
-            self.skip('Blacklist после стопа',sig,f'ещё {left/3600:.1f}ч');return
+        blocked,why=self.is_blacklisted(sig.symbol)
+        if blocked:
+            self.skip('Blacklist',sig,why);return
         # Skip stale impulse before any API work (MAX_SIGNAL_AGE_SECONDS, default 8).
         age=time.time()-sig.epoch
         if age>self.max_age or age<-2:
@@ -2031,7 +2032,7 @@ class Engine:
                 timer_label=f' · FADE против {sig_dir} · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
             if t.get('grid_v121'):
                 sizes,_=grid_policy(t);timer_label=' · сетка $'+'/'.join(fmt(v) for v in sizes)+' · стоп '+fmt(cycle_loss_floor(t))+' после третьего уровня'
-            self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · DEMO V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
+            self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
@@ -2239,6 +2240,45 @@ class Engine:
         LOG.info('BLACKLIST %s hours=%.1f',symbol,float(seconds)/3600)
         return until
 
+    def normalize_symbol(self,raw):
+        s=''.join(ch for ch in (raw or '').upper() if ch.isalnum())
+        if not s:return ''
+        if not s.endswith('USDT'):s+='USDT'
+        return s
+
+    def permanent_blacklist_add(self,symbol):
+        sym=self.normalize_symbol(symbol)
+        if not sym:return None
+        bl=self.s.setdefault('permanent_blacklist',[])
+        if sym not in bl:
+            bl.append(sym);self.save()
+        # also clear temporary entry
+        self.s.setdefault('blacklist',{}).pop(sym,None)
+        self.save()
+        LOG.info('PERMANENT_BLACKLIST %s',sym)
+        return sym
+
+    def permanent_blacklist_remove(self,symbol):
+        sym=self.normalize_symbol(symbol)
+        if not sym:return None
+        bl=self.s.setdefault('permanent_blacklist',[])
+        if sym in bl:
+            bl.remove(sym);self.save()
+        self.s.setdefault('blacklist',{}).pop(sym,None)
+        self.save()
+        LOG.info('PERMANENT_UNBLACKLIST %s',sym)
+        return sym
+
+    def is_blacklisted(self,symbol):
+        sym=self.normalize_symbol(symbol) or symbol
+        if sym in (self.s.get('permanent_blacklist') or []):
+            return True,'навсегда'
+        until=self.blacklist_until(sym)
+        if until>time.time():
+            left=max(0,until-time.time())
+            return True,f'ещё {left/3600:.1f}ч'
+        return False,''
+
     def btc_move_pct_15m(self):
         rows=self.api.klines(BTC_GUARD_SYMBOL,'1',20)
         need=int(BTC_GUARD_WINDOW_MIN)
@@ -2349,6 +2389,31 @@ class Engine:
         self.save()
         return f'✅ НОВЫЙ ЭКСПЕРИМЕНТ · DEMO\nPnL и график: 0, сделок: 0, сигналы: 0.\nСтартовый equity: {equity:.2f} USDT.\nСтарая история: /stats_archive. Входы на паузе до «Старт».'
     def command(self,text):
+        text=(text or '').strip()
+        pending=self.s.get('await_blacklist')
+        menu_set=('▶️ Старт','⏸ Пауза','💰 Баланс','📂 Позиции','📊 Статистика','📡 Сигналы',
+                  '🚫 Blacklist','✅ Unblock','/trade','/pause','/balance','/positions','/stats','/signals')
+        if pending in ('add','remove') and text and text not in menu_set:
+            self.s['await_blacklist']=None;self.save()
+            if pending=='add':
+                sym=self.permanent_blacklist_add(text)
+                if not sym:return '⚠️ Не понял тикер. Пример: MAGMA или MAGMAUSDT'
+                return f'🚫 {sym} в permanent blacklist навсегда.\nСнять: ✅ Unblock → тикер'
+            sym=self.permanent_blacklist_remove(text)
+            if not sym:return '⚠️ Не понял тикер.'
+            return f'✅ {sym} снят с permanent blacklist'
+        if text in ('🚫 Blacklist','/blacklist'):
+            self.s['await_blacklist']='add';self.save()
+            bl=self.s.get('permanent_blacklist') or []
+            lines='\n'.join('· '+x for x in bl[:40]) if bl else '· (пусто)'
+            return (f'🚫 PERMANENT BLACKLIST\nСейчас:\n{lines}\n\n'
+                    f'Пришлите тикер сообщением (MAGMA или MAGMAUSDT).\n'
+                    f'Временный бан после стопа (6ч) работает отдельно.')
+        if text in ('✅ Unblock','/unblacklist'):
+            self.s['await_blacklist']='remove';self.save()
+            bl=self.s.get('permanent_blacklist') or []
+            lines='\n'.join('· '+x for x in bl[:40]) if bl else '· (пусто)'
+            return f'✅ Снять с blacklist\nСейчас:\n{lines}\n\nПришлите тикер сообщением.'
         if text=='/reset_stats':return self.reset_statistics()
         if text=='/stats_archive':
             n=int(self.s.get('stats_session',{}).get('closed_index',0))
@@ -2364,7 +2429,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            if self.hybrid_revision==124:return '▶️ DEMO/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
+            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==123:return '▶️ DEMO/Cross V12.3.1: новые входы разрешены. ×5 · '+self.grid123_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==122:return '▶️ DEMO/Cross V12.2: новые входы разрешены. ×5 · '+self.grid122_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==121:return '▶️ DEMO/Cross V12.1: новые входы разрешены. Cross ×5 · 4 слота · 1–3 кружка · повтор ≤3 сек пропускается · оборот ≥750 тыс. · $100/$200/$400 · 3% от входа + ещё 5% от второго лимита · стоп −50 после третьего уровня · лестница 0,3% · наблюдение WS 100 мс, REST по необходимости.'
@@ -2464,7 +2529,7 @@ class Engine:
             if self.s.get('stats_session'):
                 ss=self.s['stats_session'];stamp=datetime.fromtimestamp(ss['started_at'],MINSK).strftime('%d.%m.%Y %H:%M')
                 note+=f"\nЭксперимент с {stamp} (Минск). Стартовый equity {dec(ss['equity']):.2f} USDT. Старая история в архиве."
-            return f"📊 СТАТИСТИКА · DEMO CROSS\n━━━━━━━━━━━━━━\n{self.period_stats(cl)}\n\nОбщий винрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЗанятые слоты: {len(self.s['trade'])}/{self.capacity()} · двойных {self.double_slots()}{'' if self.hybrid_revision in (117,118,119,120,121,122,123,124) else '/2'}"+by_signal+note
+            return f"📊 СТАТИСТИКА · {self.mode_label()} CROSS\n━━━━━━━━━━━━━━\n{self.period_stats(cl)}\n\nОбщий винрейт закрытых: {wins/n*100 if n else 0:.1f}%\nЗанятые слоты: {len(self.s['trade'])}/{self.capacity()} · двойных {self.double_slots()}{'' if self.hybrid_revision in (117,118,119,120,121,122,123,124) else '/2'}"+by_signal+note
         if text in ('📡 Сигналы','/signals'):
             baseline=self.s.get('stats_session',{})
             counts={k:v-baseline.get('skip_reasons',{}).get(k,0) for k,v in self.s['skip_reasons'].items()}

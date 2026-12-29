@@ -1,4 +1,4 @@
-"""Telegram reader + separate control bot + single-owner Bybit DEMO engine."""
+"""Telegram reader + control bot + Bybit DEMO/LIVE engine."""
 import os,sys,time,signal,logging,threading,queue,asyncio,json,urllib.request,urllib.parse,html
 from pathlib import Path
 from bybit import Bybit
@@ -14,7 +14,7 @@ from strategy import SOURCE,COOLDOWN_SECONDS
 LOG=logging.getLogger('impulse')
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 logging.getLogger('telethon').setLevel(logging.WARNING)
-MENU={'keyboard':[['▶️ Старт','⏸ Пауза'],['💰 Баланс','📂 Позиции'],['📊 Статистика','📡 Сигналы']],'resize_keyboard':True,'is_persistent':True}
+MENU={'keyboard':[['▶️ Старт','⏸ Пауза'],['💰 Баланс','📂 Позиции'],['📊 Статистика','📡 Сигналы'],['🚫 Blacklist','✅ Unblock']],'resize_keyboard':True,'is_persistent':True}
 stop=threading.Event()
 class Config:
     def __init__(self):
@@ -29,7 +29,10 @@ class Config:
         self.directory=os.getenv('DATA_DIR','/data')
         if os.getenv('RAILWAY_PROJECT_ID') and os.getenv('RAILWAY_VOLUME_MOUNT_PATH')!=self.directory:
             raise RuntimeError('Подключите Railway Volume к /data (DATA_DIR)')
-        if os.getenv('BYBIT_MODE','DEMO').upper()!='DEMO':raise RuntimeError('Разрешён только режим DEMO')
+        mode=(os.getenv('BYBIT_MODE','DEMO') or 'DEMO').strip().upper()
+        if mode not in ('DEMO','LIVE','MAINNET','REAL','PROD','PRODUCTION'):
+            raise RuntimeError('BYBIT_MODE must be DEMO or LIVE')
+        self.bybit_mode='DEMO' if mode=='DEMO' else 'LIVE'
         self.max_age=float(os.getenv('MAX_SIGNAL_AGE_SECONDS','8'))
         if not 2<=self.max_age<=60:raise RuntimeError('MAX_SIGNAL_AGE_SECONDS: 2–60')
 
@@ -186,9 +189,9 @@ def reader_thread(c,q):
     except Exception as e:LOG.error('Reader ended: %s',type(e).__name__);q.put(('live',False))
 
 def run():
-    c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed)
+    c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed, mode=c.bybit_mode)
     incoming=queue.Queue();outgoing=queue.Queue()
-    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=124);observer=FastLadder(feed);clock=SweepClock()
+    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=124);engine.trading_mode=c.bybit_mode;observer=FastLadder(feed);clock=SweepClock()
     feed.set_symbols(engine.s['trade']);feed.start();observer.start()
     for f,args in [(tg.command_loop,()),(tg.notify_loop,()),(reader_thread,(c,incoming))]:
         threading.Thread(target=f,args=args,daemon=True).start()
@@ -198,8 +201,8 @@ def run():
         engine.fault('Перезапуск сервиса Railway: сверка сохранённого состояния',True)
     try:
         engine.boot()
-        LOG.info('DEMO Cross account verified; stored enabled=%s',store.data['enabled'])
-        LOG.info('Impulse DEMO V12.4 Cross: %s; ожидаю канал и сверку сохранённых позиций.',engine.fixed124_text())
+        LOG.info('%s Cross account verified; stored enabled=%s', c.bybit_mode, store.data['enabled'])
+        LOG.info('Impulse %s V12.4 Cross: %s; ожидаю канал и сверку сохранённых позиций.', engine.mode_label(), engine.fixed124_text())
     except Exception as e:
         engine.stop('Настройка Bybit: '+str(e),engine.transient(e))
     try:

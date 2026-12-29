@@ -1,8 +1,16 @@
-"""Bybit V5 HTTP. All private requests are hard-bound to DEMO, never mainnet."""
-import hashlib,hmac,json,time,urllib.parse,urllib.request,urllib.error
+"""Bybit V5 HTTP. DEMO or LIVE (mainnet) via BYBIT_MODE env."""
+import hashlib,hmac,json,time,os,urllib.parse,urllib.request,urllib.error
 from strategy import dec
 
 DEMO_URL='https://api-demo.bybit.com'
+LIVE_URL='https://api.bybit.com'
+
+def bybit_base_url(mode=None):
+    m=(mode or os.getenv('BYBIT_MODE','DEMO')).strip().upper()
+    if m in ('LIVE','MAINNET','REAL','PROD','PRODUCTION'):
+        return LIVE_URL,'LIVE'
+    return DEMO_URL,'DEMO'
+
 class ApiError(RuntimeError):
     def __init__(self,code,msg):
         self.code=code
@@ -12,8 +20,9 @@ class TransportError(RuntimeError):
         self.retryable=retryable
         super().__init__('Bybit transport/response error: '+kind)
 class Bybit:
-    def __init__(self,key,secret,quote_feed=None):
+    def __init__(self,key,secret,quote_feed=None,mode=None):
         self.key=key;self.secret=secret.encode();self.quote_feed=quote_feed
+        self.base_url,self.mode=bybit_base_url(mode)
         self.offset=0;self.blocked_until=0;self.blocked_retryable=True
     def call(self,path,params=None,post=False,allow=()):
         if time.monotonic()<self.blocked_until:
@@ -23,7 +32,7 @@ class Bybit:
         ts=str(int(time.time()*1000)+self.offset)
         window='5000'
         sig=hmac.new(self.secret,(ts+self.key+window+payload).encode(),hashlib.sha256).hexdigest()
-        req=urllib.request.Request(DEMO_URL+path+('?' + payload if payload and not post else ''),
+        req=urllib.request.Request(self.base_url+path+('?' + payload if payload and not post else ''),
             data=payload.encode() if post else None, method='POST' if post else 'GET',
             headers={'Content-Type':'application/json','X-BAPI-API-KEY':self.key,
             'X-BAPI-TIMESTAMP':ts,'X-BAPI-RECV-WINDOW':window,'X-BAPI-SIGN':sig,'X-BAPI-SIGN-TYPE':'2'})
@@ -96,12 +105,12 @@ class Bybit:
         if not isinstance(rows,list):raise TransportError('missing kline list')
         return rows
     def public_ticker_universe(self):
-        # Same documented DEMO market endpoint, independent background client.
+        # Same documented market endpoint, independent background client.
         rows=self.call('/v5/market/tickers',{'category':'linear'}).get('list')
         if not isinstance(rows,list):raise TransportError('missing universe list')
         return rows
     def management_ticker(self,s):
-        # Entry and final submission rechecks still use DEMO REST ticker.
+        # Entry and final submission rechecks still use REST ticker.
         # Public WS is only a fresh read-only quote for the main manage pass.
         quote=self.quote_feed.get(s) if self.quote_feed else None
         if quote is not None:return quote
