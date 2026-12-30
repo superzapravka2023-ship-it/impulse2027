@@ -96,7 +96,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return 'FADE · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→short / short→long · blacklist 6ч · BTC guard · лестница +0,25 · BE'
+        return 'FADE · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→short / short→long · без паузы после стопа · BTC guard · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def fade_side(self,signal_side):
         """V12.4 FADE: signal LONG→SHORT, SHORT→LONG. Other revisions follow signal."""
@@ -1369,7 +1369,7 @@ class Engine:
         if t.get('grid_v121') and not t.get('grid_hard') and goal<=ZERO:
             t['risk_ready']=True;t['stop_state']='grid_wait';self.save();return False
         hard_floor=(dec(t.get('confirmed_floor')) if dec(t.get('confirmed_floor'))>ZERO else goal) if t.get('timer_only') and not self.is_hybrid(t) else cycle_loss_floor(t)
-        # V12.4: after first ladder rung (+0.25) is confirmed, never risk full loss floor again —
+        # V12.4: after first ladder rung (+0.10) is confirmed, never risk full loss floor again —
         # hard floor rises at least to break-even (0 net after modeled fees/slip in protection_price).
         if t.get('fixed_v124'):
             conf=dec(t.get('confirmed_floor'))
@@ -1980,7 +1980,7 @@ class Engine:
             elif hard_stop:
                 migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
                 bl_note=''
-                if t.get('fixed_v124') or self.hybrid_revision==124:
+                if V124_BLACKLIST_SECONDS>0 and (t.get('fixed_v124') or self.hybrid_revision==124):
                     until=self.blacklist_add(sym)
                     hrs=max(1,int((until-time.time())/3600+0.5))
                     bl_note=f'\n🚫 Blacklist {hrs}ч — новые входы по тикеру закрыты'
@@ -2225,6 +2225,7 @@ class Engine:
                 f"{scol} Сессия:  {session:+.2f} USDT")
 
     def blacklist_until(self,symbol):
+        if V124_BLACKLIST_SECONDS<=0:return 0.  # ignore legacy temporary post-stop bans
         bl=self.s.get('blacklist') or {}
         until=bl.get(symbol)
         try:return float(until) if until is not None else 0.
@@ -2232,6 +2233,7 @@ class Engine:
 
     def blacklist_add(self,symbol,seconds=None):
         seconds=V124_BLACKLIST_SECONDS if seconds is None else seconds
+        if V124_BLACKLIST_SECONDS<=0 or float(seconds)<=0:return 0.
         until=time.time()+float(seconds)
         self.s.setdefault('blacklist',{})[symbol]=until
         self.save()
