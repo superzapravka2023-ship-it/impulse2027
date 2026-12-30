@@ -96,12 +96,11 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return 'FADE · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→short / short→long · без паузы после стопа · BTC guard · лестница +0,10 · BE'
+        return 'MOMENTUM · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→long / short→short · без паузы после стопа · BTC guard · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
-    def fade_side(self,signal_side):
-        """V12.4 FADE: signal LONG→SHORT, SHORT→LONG. Other revisions follow signal."""
-        if self.hybrid_revision!=124:return signal_side
-        return 'Sell' if signal_side=='Buy' else 'Buy'
+    def entry_side(self,signal_side):
+        """Follow the signal. Existing positions keep their persisted side."""
+        return signal_side
     def mode_label(self):
         return getattr(self,'trading_mode',None) or getattr(self.api,'mode','DEMO')
     def save(self):self.store.save()
@@ -346,7 +345,7 @@ class Engine:
             return False
         now=time.time();retry=bool(t.get('is_retry'))
         if retry:self.s['retry_counts']['zero_fill']+=1
-        elif t.get('strategy_version',7)>=10 and self.s['enabled'] and self.live_ok and 0<=now-t.get('signal_epoch',0)<=RETRY_WINDOW_SECONDS:
+        elif t.get('strategy_version',7)>=10 and self.s['enabled'] and self.live_ok and 0<=now-t.get('signal_epoch',0)<=RETRY_WINDOW_SECONDS and (self.hybrid_revision!=124 or (t.get('fixed_v124') and not t.get('fade_v124') and t.get('circles') in V124_CIRCLES and t.get('side')==t.get('signal_side'))):
             self.s['retry_pending'][sym]=dict(side=t['side'],epoch=t['signal_epoch'],message_id=t['signal_id'],entry=link)
             self.s['retry_counts']['available']+=1
         self.s['trade'].pop(sym,None)
@@ -366,8 +365,9 @@ class Engine:
             self.save() # reserve message before any side effect
             if warm:continue
             if self.hybrid_revision in (117,118,119,120,121,122,123,124):
-                if sig.circles not in V117_CIRCLES:
-                    self.skip('Не 1–3 кружка',sig);continue
+                allowed=V124_CIRCLES if self.hybrid_revision==124 else V117_CIRCLES
+                if sig.circles not in allowed:
+                    self.skip('Только 1 кружок' if self.hybrid_revision==124 else 'Не 1–3 кружка',sig);continue
                 if not sig.percent.is_finite() or sig.percent<=ZERO:
                     self.skip('Некорректный процент сигнала',sig);continue
                 # Same-ticker repeat <=3s is blocked for BOTH directions,
@@ -389,7 +389,7 @@ class Engine:
                 elapsed=sig.epoch-pending['epoch']
                 if elapsed>RETRY_WINDOW_SECONDS or time.time()-pending['epoch']>RETRY_WINDOW_SECONDS+2:
                     self.s['retry_pending'].pop(sig.symbol,None);self.save()
-                elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and self.fade_side(sig.side)==pending['side']:
+                elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and self.entry_side(sig.side)==pending['side']:
                     retry=pending
                     # Consume before any check or external operation. No third try.
                     self.s['retry_pending'].pop(sig.symbol,None);self.save()
@@ -435,8 +435,10 @@ class Engine:
     def enter(self,sig,retry=None):
         if self.hybrid_revision in (121,122,123,124) and time.time()<self.s.get("entry_quarantine",{}).get(sig.symbol,0):
             self.skip("Временная сверка тикера после неопределённого входа",sig);return
-        # V12.4 FADE: trade opposite to signal direction.
-        trade_side=self.fade_side(sig.side)
+        # V12.4 Momentum: follow the signal; enforce one circle even on direct entry.
+        if self.hybrid_revision==124 and sig.circles not in V124_CIRCLES:
+            self.skip('Только 1 кружок',sig);return
+        trade_side=self.entry_side(sig.side)
         blocked,why=self.is_blacklisted(sig.symbol)
         if blocked:
             self.skip('Blacklist',sig,why);return
@@ -537,7 +539,7 @@ class Engine:
         if not ok:return
         # Persist reservation prior to sending, with deterministic exchange id.
         base=link_id(sig);link=base+'e'
-        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=(self.hybrid_revision==124),circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
+        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=False,circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
              entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
              minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
              maxlimit=str(qdata.get('maxOrderQty','0')),maxmarket=str(qdata.get('maxMktOrderQty','0')),maker=str(maker),fee_verified=verified,
@@ -2028,6 +2030,8 @@ class Engine:
             if t.get('fade_v124'):
                 sig_dir='LONG' if t.get('signal_side')=='Buy' else 'SHORT'
                 timer_label=f' · FADE против {sig_dir} · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
+            elif t.get('fixed_v124') and t.get('signal_side')==t.get('side'):
+                timer_label=f' · MOMENTUM по сигналу · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
             if t.get('grid_v121'):
                 sizes,_=grid_policy(t);timer_label=' · сетка $'+'/'.join(fmt(v) for v in sizes)+' · стоп '+fmt(cycle_loss_floor(t))+' после третьего уровня'
             self.push(f"{mark} ВХОД · {sym} {direction}\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
@@ -2408,7 +2412,7 @@ class Engine:
             lines='\n'.join('· '+x for x in bl[:40]) if bl else '· (пусто)'
             return (f'🚫 PERMANENT BLACKLIST\nСейчас:\n{lines}\n\n'
                     f'Пришлите тикер сообщением (MAGMA или MAGMAUSDT).\n'
-                    f'Временный бан после стопа (6ч) работает отдельно.')
+                    + ('Временный бан после стопа отключён.' if self.hybrid_revision==124 else 'Временный бан после стопа (6ч) работает отдельно.'))
         if text in ('✅ Unblock','/unblacklist'):
             self.s['await_blacklist']='remove';self.save()
             bl=self.s.get('permanent_blacklist') or []
@@ -2429,7 +2433,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
+            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+' · только 1 кружок · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==123:return '▶️ DEMO/Cross V12.3.1: новые входы разрешены. ×5 · '+self.grid123_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==122:return '▶️ DEMO/Cross V12.2: новые входы разрешены. ×5 · '+self.grid122_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==121:return '▶️ DEMO/Cross V12.1: новые входы разрешены. Cross ×5 · 4 слота · 1–3 кружка · повтор ≤3 сек пропускается · оборот ≥750 тыс. · $100/$200/$400 · 3% от входа + ещё 5% от второго лимита · стоп −50 после третьего уровня · лестница 0,3% · наблюдение WS 100 мс, REST по необходимости.'
@@ -2543,7 +2547,7 @@ class Engine:
                 if self.hybrid_revision==120:msg=msg.replace('V11.7','V12.0').replace('−1,20','−2,50')+'\nЛестница: наблюдение WS 100 мс, дополнительная сверка ≤2/сек, только при новой ступени/подтверждении.'
                 if self.hybrid_revision==121:msg=msg.replace('V11.7','V12.1').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35','$100/$200/$400, доборы: 3% от входа и ещё 5% от второго лимита; стоп −50 после третьего уровня; лестница 0,3% чистыми')+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
                 if self.hybrid_revision==122:msg=msg.replace('V11.7','V12.2').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.grid122_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
-                if self.hybrid_revision==124:msg=msg.replace('V11.7','V12.4').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.fixed124_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
+                if self.hybrid_revision==124:msg=msg.replace('V11.7','V12.4').replace('Вход: 1–3 кружка без ограничения процента импульса или отдельных квот.','Вход: только 1 кружок, по направлению сигнала.').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.fixed124_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
                 if self.hybrid_revision==123:msg=msg.replace('V11.7','V12.3.1').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.grid123_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
             elif self.hybrid_revision==116:
                 msg=msg.replace('Фильтр спреда выключен.','WS: поток ≥60%, направление, глубина, откат и спред ≤0,10%.').replace('Market Reduce Only −2,40','Market Reduce Only −1,00')
@@ -2555,7 +2559,7 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
+        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+' · только 1 кружок · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==123:return f'🤖 Impulse DEMO V12.3.1 · CROSS\n{self.status_lines()}\n×5 · '+self.grid123_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==122:return f'🤖 Impulse DEMO V12.2 · CROSS\n{self.status_lines()}\n×5 · '+self.grid122_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==121:return f"🤖 Impulse DEMO V12.1 · CROSS\n{self.status_lines()}\n×5 · 4 общих слота · 1–3 кружка · повтор ≤3 сек пропускается · $100/$200/$400 · оборот ≥750 тыс. · стоп −50 после третьего уровня · лестница 0,3% без потолка · WS наблюдение 100 мс · старые циклы сохранены"
