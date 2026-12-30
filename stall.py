@@ -4,7 +4,7 @@ Not a blind timer. After an observation window, if there is still no confirmed
 ladder rung and net PnL never reached the "impulse started" threshold, exit.
 
 A confirmed ladder floor (>0) means impulse is active — stall never fires.
-Catastrophe exchange stop (configured per cycle) is separate and only for bot/API failure.
+Catastrophe exchange stop (-5) is separate and only for bot/API failure.
 
 Tunable by Railway env vars.
 """
@@ -19,7 +19,7 @@ STALL_ENABLED = os.environ.get('STALL_EXIT','0').strip()=='1'  # default OFF: pu
 # Observation window: enough to see if impulse developed, not a forced exit clock.
 STALL_SECONDS = _env_dec('STALL_SECONDS','12')
 MIN_HOLD_SECONDS = _env_dec('STALL_MIN_HOLD','3')
-# Net must reach this to count as "impulse started" (toward first rung +0.10).
+# Net must reach this to count as "impulse started" (toward first rung +0.25).
 STALL_MIN_NET = _env_dec('STALL_MIN_NET','0.10')
 # Early cut: clearly no impulse (deep red) — do not wait full window.
 STALL_ADVERSE_NET = _env_dec('STALL_ADVERSE_NET','-0.35')

@@ -27,7 +27,7 @@ V113_TIMER_SECONDS=120 # new V11.3 cohort
 HYBRID_MAX_SAMPLE_GAP=15 # unobserved gaps break continuity
 MAX_NEGATIVE_SAMPLE_GAP=30
 class Engine:
-    def __init__(self,api,store,notify,max_age=12,new_time_stop=True,negative_timer=True,hybrid=True,hybrid_revision=115,impulse_feed=None):
+    def __init__(self,api,store,notify,max_age=12,new_time_stop=True,negative_timer=True,hybrid=True,hybrid_revision=115,impulse_feed=None,auto_retry_all=False):
         self.api=api;self.store=store;self.s=store.data;self.notify=notify
         self.max_age=max_age;self.ready=False;self.last_error='';self.live_ok=False
         self.new_time_stop=new_time_stop
@@ -37,6 +37,8 @@ class Engine:
         self.hybrid_revision=hybrid_revision
         self.last_positive_amend=-1e9
         self.impulse_feed=impulse_feed
+        self.signal_source='telegram';self.source_ready=None;self.source_status=None
+        self.auto_retry_all=bool(auto_retry_all)
         if hybrid_revision in (116,117,118,119,120,121,122,123,124) and not (hybrid and new_time_stop and negative_timer):raise ValueError('V11.6/11.7 requires fixed-stop execution mode')
         # A restart cannot prove uninterrupted negative PnL while offline.
         for t in self.s['trade'].values():
@@ -47,6 +49,17 @@ class Engine:
         self.s.setdefault('recovery',None)
         self.s.setdefault('status_outbox',[])
         self.s.setdefault('notice_seq',0)
+        if self.auto_retry_all:
+            # Preserve explicit operator intent across every fault and restart.
+            # A legacy disabled state with no recovery marker is ambiguous and
+            # must never silently start. A known prior recovery is authorized.
+            self.s.setdefault('run_requested',bool(self.s.get('enabled') or self.s.get('recovery')))
+            if self.s['run_requested'] is not True:
+                self.s['enabled']=False;self.s['recovery']=None
+            elif self.s.get('recovery'):
+                self.s['recovery']['auto']=True
+            self.s['btc_guard_ok_at']=0
+            self.s['btc_guard_checked_at']=0
         # A pre-V10.3 disabled state is intentionally NOT auto-enabled.
         self.recovery_good=0;self.recovery_next=0;self.fault_serial=0
         if self.s['recovery']:
@@ -96,10 +109,10 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     @staticmethod
     def fixed124_text():
-        return 'MOMENTUM · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→long / short→short · без паузы после стопа · BTC guard · лестница +0,10 · BE'
+        return 'MOMENTUM · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→long / short→short · blacklist 6ч · без Innovation Zone · BTC guard · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def entry_side(self,signal_side):
-        """Follow the signal. Existing positions keep their persisted side."""
+        """All new cycles follow the impulse direction."""
         return signal_side
     def mode_label(self):
         return getattr(self,'trading_mode',None) or getattr(self.api,'mode','DEMO')
@@ -148,6 +161,19 @@ class Engine:
     def fault(self,reason,recoverable=False):
         # Only an already-running bot may arm auto-resume. Explicit manual
         # holds and unknown saved states never acquire permission to restart.
+        if self.auto_retry_all:
+            self.fault_serial+=1;self.recovery_good=0
+            self.s['enabled']=False;self.ready=False;self.last_error=reason
+            self.s['retry_pending'].clear()
+            if self.s.get('run_requested') is True:
+                episode=self.s.get('recovery')
+                if not episode:
+                    self.s['recovery']=dict(reason=reason,initial_reason=reason,auto=True,hard=not recoverable,started=time.time())
+                    self.status_notice('⏸ АВАРИЙНАЯ ПАУЗА · '+self.mode_label()+'\n━━━━━━━━━━━━━━\nПричина: '+reason+'\n🔄 Повторяю сверку и автоматически возобновлю входы только после двух успешных проверок.')
+                else:
+                    episode.update(reason=reason,auto=True,hard=not recoverable)
+            self.save()
+            return
         self.fault_serial+=1;self.recovery_good=0
         running=self.s['enabled'];episode=self.s.get('recovery')
         self.s['enabled']=False;self.ready=False;self.last_error=reason
@@ -163,6 +189,12 @@ class Engine:
         elif episode and episode['auto']:
             episode['reason']=reason
         self.save()
+    def ensure_recovery_requested(self):
+        """Watch for any lost entry permission while the operator wants RUN."""
+        if not self.auto_retry_all or self.s.get('run_requested') is not True:return
+        if not self.s.get('recovery') and (not self.s.get('enabled') or not self.ready or not self.live_ok or not self.btc_recovery_safe()):
+            self.fault(self.last_error or 'Автоконтроль: входы остановлены; повторная сверка',True)
+
     def stop(self,reason,recoverable=False):
         self.fault(reason,recoverable)
         self.warn('stop:'+reason,reason)
@@ -177,6 +209,7 @@ class Engine:
     def recovery_verified(self):
         """Read-only proof after a fresh manage pass. Never reset a slot/stop."""
         if not self.live_ok or self.s.get('v9_migration_pending'):return False
+        if self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe()):return False
         if self.api.account().get('marginMode')!='REGULAR_MARGIN':
             self.stop('В Bybit DEMO включите Cross Margin (не Portfolio или Isolated)')
             return False
@@ -267,9 +300,12 @@ class Engine:
     def try_recovery(self):
         rec=self.s.get('recovery')
         if not rec or not rec['auto'] or not self.live_ok:return
+        if self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe()):
+            self.recovery_good=0;return
         now=time.monotonic()
+        if now<getattr(self.api,'blocked_until',0):return
         if now<self.recovery_next:return
-        self.recovery_next=now+RECOVERY_INTERVAL
+        self.recovery_next=now+(30 if self.auto_retry_all and rec.get('hard') else RECOVERY_INTERVAL)
         try:
             serial=self.fault_serial
             self.sync_funding(force=True)
@@ -286,12 +322,15 @@ class Engine:
         if not self.s.get('recovery') or not self.s['recovery']['auto']:return
         self.resume('Автоматическое восстановление')
     def resume(self,how):
+        if self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe() or not self.live_ok):
+            self.recovery_good=0;return False
         old=self.s.get('recovery')
         self.s['recovery']=None;self.s['enabled']=True;self.ready=True;self.last_error=''
         self.recovery_good=0;self.s['retry_pending'].clear()
         if old:
             self.status_notice('▶️ ТОРГОВЛЯ ВОЗОБНОВЛЕНА · '+self.mode_label()+'\n━━━━━━━━━━━━━━\n✅ Входы разрешены. '+how+'.\nПозиции, ордера и защита сверены.\nПричина паузы: '+old.get('initial_reason',old['reason']))
         else:self.save()
+        return True
     def boot(self):
         a=self.api.account()
         if a.get('marginMode')!='REGULAR_MARGIN':
@@ -328,7 +367,7 @@ class Engine:
         return sum(t.get('circles',1)==2 for t in self.s['trade'].values())
     def set_live(self,value):
         was=self.live_ok;self.live_ok=value
-        if was and not value:self.fault('Потеря связи с каналом Telegram',True)
+        if was and not value:self.fault('Потеря связи со сканером Bybit' if self.signal_source=='bybit' else 'Потеря связи с каналом Telegram',True)
         if not value and self.s['retry_pending']:
             self.s['retry_pending'].clear();self.save()
     @staticmethod
@@ -345,8 +384,8 @@ class Engine:
             return False
         now=time.time();retry=bool(t.get('is_retry'))
         if retry:self.s['retry_counts']['zero_fill']+=1
-        elif t.get('strategy_version',7)>=10 and self.s['enabled'] and self.live_ok and 0<=now-t.get('signal_epoch',0)<=RETRY_WINDOW_SECONDS and (self.hybrid_revision!=124 or (t.get('fixed_v124') and not t.get('fade_v124') and t.get('circles') in V124_CIRCLES and t.get('side')==t.get('signal_side'))):
-            self.s['retry_pending'][sym]=dict(side=t['side'],epoch=t['signal_epoch'],message_id=t['signal_id'],entry=link)
+        elif t.get('strategy_version',7)>=10 and self.s['enabled'] and self.live_ok and 0<=now-t.get('signal_epoch',0)<=RETRY_WINDOW_SECONDS:
+            self.s['retry_pending'][sym]=dict(side=t['side'],epoch=t['signal_epoch'],message_id=t['signal_id'],entry=link,source=t.get('signal_source','telegram'))
             self.s['retry_counts']['available']+=1
         self.s['trade'].pop(sym,None)
         self.s['entry_unfilled']=self.s.get('entry_unfilled',0)+1
@@ -354,10 +393,22 @@ class Engine:
         self.push(f"ℹ️ {sym}: вход не исполнен. status={order.get('orderStatus')} cancelType={str(order.get('cancelType') or '-')[:100]} rejectReason={str(order.get('rejectReason') or '-')[:100]} executed=0; retry={'да' if retry else 'нет'} (msg {t['signal_id']})")
         return True
     def handle_message(self,message_id,epoch,text,warm=False):
-        # Telegram message IDs in the configured channel are monotonically increasing.
+        # Never advance the Telegram cursor for locally generated Bybit signals.
+        if self.signal_source!='telegram':return
         if message_id<=self.s['last_message']:return
         self.s['last_message']=message_id
-        for sig in parse(text,epoch,message_id):
+        self._handle_signals(parse(text,epoch,message_id),warm)
+    def handle_bybit_signal(self,sig):
+        if self.signal_source!='bybit' or sig.source!='bybit':return
+        if not self.source_ready or not self.source_ready(sig):return
+        if sig.message_id<=self.s.get('last_bybit_message',0):return
+        if (not sig.percent.is_finite() or sig.percent<BYBIT_IMPULSE_THRESHOLD_PCT or
+            not 0<=sig.window_seconds<=BYBIT_IMPULSE_WINDOW_SECONDS or sig.side not in ('Buy','Sell')):return
+        self.s['last_bybit_message']=sig.message_id
+        self._handle_signals((sig,),False)
+    def _handle_signals(self,signals,warm=False):
+        for sig in signals:
+            epoch=sig.epoch
             self.s['signals']+=0 if warm else 1
             prev=self.s['cooldown'].get(sig.symbol)
             # Every alert (including red/green repeated dots and rejected trades) updates cooldown.
@@ -365,9 +416,8 @@ class Engine:
             self.save() # reserve message before any side effect
             if warm:continue
             if self.hybrid_revision in (117,118,119,120,121,122,123,124):
-                allowed=V124_CIRCLES if self.hybrid_revision==124 else V117_CIRCLES
-                if sig.circles not in allowed:
-                    self.skip('Только 1 кружок' if self.hybrid_revision==124 else 'Не 1–3 кружка',sig);continue
+                if sig.circles not in V117_CIRCLES:
+                    self.skip('Не 1–3 кружка',sig);continue
                 if not sig.percent.is_finite() or sig.percent<=ZERO:
                     self.skip('Некорректный процент сигнала',sig);continue
                 # Same-ticker repeat <=3s is blocked for BOTH directions,
@@ -387,7 +437,7 @@ class Engine:
             retry=None
             if pending:
                 elapsed=sig.epoch-pending['epoch']
-                if elapsed>RETRY_WINDOW_SECONDS or time.time()-pending['epoch']>RETRY_WINDOW_SECONDS+2:
+                if pending.get('source','telegram')!=sig.source or elapsed>RETRY_WINDOW_SECONDS or time.time()-pending['epoch']>RETRY_WINDOW_SECONDS+2:
                     self.s['retry_pending'].pop(sig.symbol,None);self.save()
                 elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and self.entry_side(sig.side)==pending['side']:
                     retry=pending
@@ -435,9 +485,7 @@ class Engine:
     def enter(self,sig,retry=None):
         if self.hybrid_revision in (121,122,123,124) and time.time()<self.s.get("entry_quarantine",{}).get(sig.symbol,0):
             self.skip("Временная сверка тикера после неопределённого входа",sig);return
-        # V12.4 Momentum: follow the signal; enforce one circle even on direct entry.
-        if self.hybrid_revision==124 and sig.circles not in V124_CIRCLES:
-            self.skip('Только 1 кружок',sig);return
+        # V12.4 MOMENTUM: trade in signal direction.
         trade_side=self.entry_side(sig.side)
         blocked,why=self.is_blacklisted(sig.symbol)
         if blocked:
@@ -489,8 +537,8 @@ class Engine:
                     and str(stop.get('reduceOnly')).lower()=='true' and str(stop.get('closeOnTrigger')).lower()=='true'
                     and dec(stop.get('leavesQty') or stop.get('qty'))==dec(position.get('size'))):
                 self.skip('Ожидание подтверждения биржевой защиты/закрытия',sig);return
-        if not self.s['enabled'] or not self.live_ok:
-            self.skip('Пауза/нет связи',sig);return
+        if not self.s['enabled'] or not self.live_ok or (self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe())):
+            self.skip('Пауза/нет связи/BTC Guard',sig);return
         if retry is not None:
             if (not self.confirmed_zero(self.api.order(sig.symbol,retry['entry']),sig.symbol,retry['entry'])
                 or any(x.get('symbol')==sig.symbol for x in self.last_positions)
@@ -499,8 +547,8 @@ class Engine:
         ins=self.api.instrument(sig.symbol)
         if not ins or ins.get('status')!='Trading' or ins.get('contractType')!='LinearPerpetual' or ins.get('settleCoin')!='USDT':
             raise ValueError('Не USDT perpetual в Trading')
-        if ins.get('isPreListing') or str(ins.get('innovation','0'))=='1':
-            raise ValueError('Pre-market / Innovation исключены')
+        if not allowed_crypto_perpetual(ins):
+            self.skip('Innovation / Pre-market / не крипто или не подтверждён symbolType',sig);return
         maker,taker,verified=self.api.fee(sig.symbol)
         if maker<ZERO:maker=ZERO
         qdata=ins['lotSizeFilter'];tick=dec(ins['priceFilter']['tickSize'])
@@ -533,13 +581,17 @@ class Engine:
             q2=qty_for(sizes[1],p2,step,qdata["minOrderQty"],qdata.get("minNotionalValue","0"),qdata.get("maxOrderQty","0"));q3=qty_for(sizes[2],p3,step,qdata["minOrderQty"],qdata.get("minNotionalValue","0"),qdata.get("maxOrderQty","0"))
             if maxmarket<=ZERO or qty+q2+q3>maxmarket:raise ValueError("Суммарный объём сетки превышает Market limit")
         self.api.leverage(sig.symbol)
+        if sig.source=='bybit' and (not self.source_ready or not self.source_ready(sig)):
+            self.skip('Потеря связи со сканером Bybit',sig);return
         if time.time()-sig.epoch>self.max_age:
             raise ValueError('Сигнал устарел при подготовке')
         ok,quality=self.check_impulse_entry(sig,bid,ask,'after_prepare')
         if not ok:return
+        if self.auto_retry_all and (not self.s.get('run_requested') or not self.s.get('enabled') or not self.btc_recovery_safe()):
+            self.skip('Автовосстановление/BTC Guard: вход заблокирован перед заявкой',sig);return
         # Persist reservation prior to sending, with deterministic exchange id.
         base=link_id(sig);link=base+'e'
-        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=False,circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
+        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=False,direct_momentum_v124=(self.hybrid_revision==124 and sig.source=='bybit'),circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
              entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
              minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
              maxlimit=str(qdata.get('maxOrderQty','0')),maxmarket=str(qdata.get('maxMktOrderQty','0')),maker=str(maker),fee_verified=verified,
@@ -547,6 +599,7 @@ class Engine:
              tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
              target=None,manual_warning=False,strategy_version=10,risk_version=10,ladder_unbounded=NEW_UNCAPPED,loss_floor=fmt(NEW_LOSS_FLOOR),risk_ready=False,signal_epoch=sig.epoch,is_retry=retry is not None,taker=str(max(taker,D('.00055'))),
              stop_links=[],stop_seq=0,stop_link=None,floor_goal='0',confirmed_floor='0',stop_state='none')
+        if sig.source=='bybit':t.update(signal_source='bybit',signal_percent=str(sig.percent),signal_window_seconds=sig.window_seconds,signal_start_price=sig.start_price,signal_end_price=sig.end_price)
         if new_hybrid and self.hybrid_revision in (115,116,117,118,119,120,121,122,123,124):
             # Cohort marker; deliberately no software time exit or averaging.
             t.update(fixed_v115=True,timer_only=False,loss_floor=fmt(V115_LOSS_FLOOR),
@@ -583,6 +636,12 @@ class Engine:
                 if ok:self.skip('Сигнал устарел перед отправкой',sig)
                 self.save();return
             t['impulse_quality']=metrics
+        if sig.source=='bybit' and (not self.source_ready or not self.source_ready(sig) or time.time()-sig.epoch>self.max_age):
+            # Reservation exists, but no exchange order has been submitted.
+            self.s['trade'].pop(sig.symbol,None)
+            if retry is not None:self.s['retry_counts']['attempts']-=1
+            self.skip('Сигнал Bybit устарел / WS отключён перед отправкой',sig)
+            self.save();return
         try:
             start_req=time.monotonic()
             LOG.info('ENTRY_REQUEST %s signal_age_ms=%s',sig.symbol,int(1000*(time.time()-sig.epoch)))
@@ -991,8 +1050,8 @@ class Engine:
         last=t.get('negative_last_seen')
         return last is not None and 0<=time.monotonic()-last<=(HYBRID_MAX_SAMPLE_GAP if self.is_hybrid(t) else MAX_NEGATIVE_SAMPLE_GAP)
     def stall_observe(self,t,q,cash,quote):
-        # Primary V12.4 exit: no impulse → market close (not the catastrophe exchange stop).
-        if not STALL_ENABLED or t.get('stall_due') or t.get('timer_exit_links'):return
+        # Primary V12.4 exit: no impulse → market close (not the catastrophe -5 stop).
+        if t.get('direct_momentum_v124') or not STALL_ENABLED or t.get('stall_due') or t.get('timer_exit_links'):return
         conf=dec(t.get('confirmed_floor'))
         if conf>ZERO:return  # impulse active, ladder owns it
         try:
@@ -1982,7 +2041,7 @@ class Engine:
             elif hard_stop:
                 migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
                 bl_note=''
-                if V124_BLACKLIST_SECONDS>0 and (t.get('fixed_v124') or self.hybrid_revision==124):
+                if t.get('fixed_v124') or self.hybrid_revision==124:
                     until=self.blacklist_add(sym)
                     hrs=max(1,int((until-time.time())/3600+0.5))
                     bl_note=f'\n🚫 Blacklist {hrs}ч — новые входы по тикеру закрыты'
@@ -2030,11 +2089,12 @@ class Engine:
             if t.get('fade_v124'):
                 sig_dir='LONG' if t.get('signal_side')=='Buy' else 'SHORT'
                 timer_label=f' · FADE против {sig_dir} · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
-            elif t.get('fixed_v124') and t.get('signal_side')==t.get('side'):
-                timer_label=f' · MOMENTUM по сигналу · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
+            elif t.get('fixed_v124'):
+                timer_label=f' · MOMENTUM по импульсу · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
             if t.get('grid_v121'):
                 sizes,_=grid_policy(t);timer_label=' · сетка $'+'/'.join(fmt(v) for v in sizes)+' · стоп '+fmt(cycle_loss_floor(t))+' после третьего уровня'
-            self.push(f"{mark} ВХОД · {sym} {direction}\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
+            source_line=(f"Bybit WS · {dec(t.get('signal_percent')):.2f}% за {t.get('signal_window_seconds',0):.1f} сек" if t.get('signal_source')=='bybit' else f"{t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}")
+            self.push(f"{mark} ВХОД · {sym} {direction}\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {source_line}",kind='entry')
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
@@ -2161,7 +2221,7 @@ class Engine:
         hours,minutes=divmod(minutes,60);days,hours=divmod(hours,24)
         return f'{days} д {hours} ч {minutes:02d} мин' if days else f'{hours} ч {minutes:02d} мин'
     def status_lines(self):
-        status='разрешены' if self.s['enabled'] and self.ready and self.live_ok and not self.s.get('v9_migration_pending') else 'остановлены'
+        status='разрешены' if self.s['enabled'] and self.ready and self.live_ok and not self.s.get('v9_migration_pending') and (not self.auto_retry_all or self.btc_recovery_safe()) else 'остановлены'
         unprotected=[t['symbol'] for t in self.s['trade'].values() if not t.get('risk_ready')]
         lines=[f'Входы: {status} · связь: {"есть" if self.live_ok else "нет"}']
         feed=getattr(self.api,'quote_feed',None)
@@ -2169,7 +2229,7 @@ class Engine:
         if self.s.get('v9_migration_pending'):lines.append('Сверка сохранённых позиций: ожидается подтверждение.')
         if unprotected:lines.append('Стоп/сверка не подтверждены: '+', '.join(unprotected))
         if self.s.get('recovery'):
-            lines.append('Автовосстановление: '+('ожидает сверки' if self.s['recovery']['auto'] else 'заблокировано; нужна ручная проверка'))
+            lines.append('Автовосстановление: '+('ожидает безопасной сверки' if self.auto_retry_all else 'ожидает сверки' if self.s['recovery']['auto'] else 'заблокировано; нужна ручная проверка'))
         if self.last_error:lines.append('⚠️ '+str(self.last_error)[:250])
         if self.s['technical_events']:
             # Prefer the newest warning over routine protection confirmations.
@@ -2229,7 +2289,6 @@ class Engine:
                 f"{scol} Сессия:  {session:+.2f} USDT")
 
     def blacklist_until(self,symbol):
-        if V124_BLACKLIST_SECONDS<=0:return 0.  # ignore legacy temporary post-stop bans
         bl=self.s.get('blacklist') or {}
         until=bl.get(symbol)
         try:return float(until) if until is not None else 0.
@@ -2237,7 +2296,6 @@ class Engine:
 
     def blacklist_add(self,symbol,seconds=None):
         seconds=V124_BLACKLIST_SECONDS if seconds is None else seconds
-        if V124_BLACKLIST_SECONDS<=0 or float(seconds)<=0:return 0.
         until=time.time()+float(seconds)
         self.s.setdefault('blacklist',{})[symbol]=until
         self.save()
@@ -2294,6 +2352,11 @@ class Engine:
             return (latest_close-open_15)/open_15*D(100)
         except (IndexError,TypeError,InvalidOperation,ValueError):return None
 
+    def btc_recovery_safe(self):
+        if not self.auto_retry_all:return True
+        age=time.time()-float(self.s.get('btc_guard_ok_at') or 0)
+        return 0<=age<=90 and not (self.s.get('btc_guard') or {}).get('active')
+
     def btc_guard_check(self):
         if self.hybrid_revision!=124:return
         now=time.time()
@@ -2304,10 +2367,16 @@ class Engine:
         except Exception as e:
             LOG.warning('BTC_GUARD check failed: %s',type(e).__name__);self.save();return
         if move is None:self.save();return
+        if self.auto_retry_all:self.s['btc_guard_ok_at']=now
         guard=self.s.get('btc_guard') or {}
         abs_move=abs(move)
         direction='LONG' if move>0 else 'SHORT'
         if abs_move>=BTC_GUARD_MOVE_PCT and not guard.get('active'):
+            if self.auto_retry_all:
+                auto=self.s.get('run_requested') is True
+                self.s['btc_guard']=dict(active=True,since=now,move=fmt(move),direction=direction,auto_paused=auto)
+                if auto:self.fault(f'BTC GUARD: BTCUSDT {move:+.2f}% за 15 минут; ждём успокоения',True)
+                self.save();return
             auto=bool(self.s.get('enabled'))
             self.s['btc_guard']=dict(active=True,since=now,move=fmt(move),direction=direction,auto_paused=auto)
             if auto:
@@ -2325,6 +2394,9 @@ class Engine:
         elif guard.get('active') and abs_move<=BTC_GUARD_CALM_PCT:
             auto=bool(guard.get('auto_paused'))
             self.s['btc_guard']=dict(active=False,since=0,move=fmt(move),direction='',auto_paused=False)
+            if self.auto_retry_all:
+                self.ensure_recovery_requested()
+                self.save();return
             if auto and not self.s.get('recovery'):
                 self.s['enabled']=True
                 self.push(
@@ -2369,7 +2441,7 @@ class Engine:
     def session_unreconciled(self):
         return self.s['unreconciled_closed'][int(self.s.get('stats_session',{}).get('unreconciled_index',0)):]
     def reset_statistics(self):
-        if self.s['enabled'] or self.s.get('recovery'):
+        if self.s['enabled'] or self.s.get('recovery') or (self.auto_retry_all and self.s.get('run_requested')):
             return '⚠️ Сначала нажмите «Пауза»; дождитесь остановки новых входов.'
         # No state deletion. Require all owned intent/ledger processing to
         # finish and a fresh exchange-flat proof before advancing the report boundary.
@@ -2391,7 +2463,7 @@ class Engine:
             skip_reasons=dict(self.s['skip_reasons']),retry_counts=dict(self.s['retry_counts']),
             entry_unfilled=self.s.get('entry_unfilled',0))
         self.save()
-        return f'✅ НОВЫЙ ЭКСПЕРИМЕНТ · DEMO\nPnL и график: 0, сделок: 0, сигналы: 0.\nСтартовый equity: {equity:.2f} USDT.\nСтарая история: /stats_archive. Входы на паузе до «Старт».'
+        return f'✅ НОВЫЙ ЭКСПЕРИМЕНТ · {self.mode_label()}\nPnL и график: 0, сделок: 0, сигналы: 0.\nСтартовый equity: {equity:.2f} USDT.\nСтарая история: /stats_archive. Входы на паузе до «Старт».'
     def command(self,text):
         text=(text or '').strip()
         pending=self.s.get('await_blacklist')
@@ -2412,7 +2484,7 @@ class Engine:
             lines='\n'.join('· '+x for x in bl[:40]) if bl else '· (пусто)'
             return (f'🚫 PERMANENT BLACKLIST\nСейчас:\n{lines}\n\n'
                     f'Пришлите тикер сообщением (MAGMA или MAGMAUSDT).\n'
-                    + ('Временный бан после стопа отключён.' if self.hybrid_revision==124 else 'Временный бан после стопа (6ч) работает отдельно.'))
+                    f'Временный бан после стопа (6ч) работает отдельно.')
         if text in ('✅ Unblock','/unblacklist'):
             self.s['await_blacklist']='remove';self.save()
             bl=self.s.get('permanent_blacklist') or []
@@ -2422,9 +2494,16 @@ class Engine:
         if text=='/stats_archive':
             n=int(self.s.get('stats_session',{}).get('closed_index',0))
             rows=self.s['closed'][:n]
-            return f'📚 АРХИВ ПРЕЖНИХ ЭКСПЕРИМЕНТОВ · DEMO\nЗакрытых сделок: {n}\nЧистый PnL: {sum((dec(x["pnl"]) for x in rows),ZERO):+.4f} USDT\nВ текущий эксперимент не включены.'
+            return f'📚 АРХИВ ПРЕЖНИХ ЭКСПЕРИМЕНТОВ · {self.mode_label()}\nЗакрытых сделок: {n}\nЧистый PnL: {sum((dec(x["pnl"]) for x in rows),ZERO):+.4f} USDT\nВ текущий эксперимент не включены.'
         if text in ('▶️ Старт','/trade'):
-            if not self.live_ok:return '⏳ Канал пока не подключён. Дождитесь уведомления.'
+            if self.auto_retry_all:
+                self.s['run_requested']=True
+                if self.s.get('enabled') and self.ready and self.live_ok and self.btc_recovery_safe():
+                    self.save();return '▶️ Торговля уже активна. '+self.fixed124_text()
+                self.fault('Запрошен Старт: проверка Bybit, BTC Guard и защиты',True)
+                self.recovery_next=0
+                return '🔄 Старт сохранён. После двух успешных сверок и при спокойном BTC Guard торговля возобновится автоматически.'
+            if not self.live_ok:return '⏳ Сканер Bybit пока не подключён.' if self.signal_source=='bybit' else '⏳ Канал пока не подключён. Дождитесь уведомления.'
             serial=self.fault_serial
             try:
                 self.boot();self.tick();self.sync_funding(force=True)
@@ -2433,7 +2512,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+' · только 1 кружок · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
+            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+(' · Bybit WS ≥3% за ≤7 мин · повтор ≤3 сек · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.')
             if self.hybrid_revision==123:return '▶️ DEMO/Cross V12.3.1: новые входы разрешены. ×5 · '+self.grid123_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==122:return '▶️ DEMO/Cross V12.2: новые входы разрешены. ×5 · '+self.grid122_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==121:return '▶️ DEMO/Cross V12.1: новые входы разрешены. Cross ×5 · 4 слота · 1–3 кружка · повтор ≤3 сек пропускается · оборот ≥750 тыс. · $100/$200/$400 · 3% от входа + ещё 5% от второго лимита · стоп −50 после третьего уровня · лестница 0,3% · наблюдение WS 100 мс, REST по необходимости.'
@@ -2444,6 +2523,9 @@ class Engine:
             if self.hybrid_revision==116:return f'▶️ DEMO/Cross V11.6.1 (поток ≥60%): новые входы разрешены при свежем WS-фильтре. ×5 · 7 слотов (двойных до 2) · {COOLDOWN_MINUTES} мин · оборот ≥750 тыс. · $200 без добора · Market Reduce Only −1,00 без таймстопа · лестница +0,35 без потолка · старые циклы сохранены · один подтверждённый повтор.'
             return f'▶️ DEMO/Cross V11.5: новые входы разрешены. ×5 · 7 общих слотов (двойных до 2) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥750 тыс. USDT · фильтр спреда выключен · $200 без добора · условный Market Reduce Only −2,40 без таймстопа (новые); старые циклы сохранены · ранняя защита +0,35 · лестница без потолка, запас +0,10 · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
+            if self.auto_retry_all:
+                self.s['run_requested']=False
+                if self.s.get('btc_guard'):self.s['btc_guard']['auto_paused']=False
             self.s['enabled']=False;self.s['recovery']=None;self.last_error=''
             self.recovery_good=0;self.s['retry_pending'].clear();self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
@@ -2458,7 +2540,7 @@ class Engine:
             self.save();return '⏸ Новые входы остановлены вручную. Автовосстановление отключено до «Старт». Тейки и защита открытых позиций продолжают обслуживаться.'
         if text in ('💰 Баланс','/balance'):
             w=self.api.wallet()
-            return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · стоп {fmt(V124_LOSS_FLOOR)} · до 3 слотов (риск ≈ {fmt(V124_LOSS_FLOOR*V124_CAPACITY)} USDT).\nCross: общая маржа; стоп не зависит от размера счёта.")
+            return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · стоп −5 · до 3 слотов (риск ≈ −15 USDT).\nCross: общая маржа; стоп не зависит от размера счёта.")
         if text in ('📂 Позиции','/positions'):
             pos=self.api.positions()
             if not pos:return '📂 Открытых позиций нет.\n'+self.status_lines()
@@ -2466,7 +2548,7 @@ class Engine:
             for p in pos:
                 sym=p['symbol'];t=self.s['trade'].get(sym)
                 lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {('без лимитки (лестница)' if t.get('ladder_unbounded') else t.get('target')) if t else 'сторонняя позиция'}\n{self.position_protection_text(t)}")
-            return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
+            return '📂 '+self.mode_label()+' позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
         if text in ('📊 Статистика','/stats'):
             cl=self.session_closed();n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
             wins=sum(dec(x['pnl'])>0 for x in cl)
@@ -2547,11 +2629,14 @@ class Engine:
                 if self.hybrid_revision==120:msg=msg.replace('V11.7','V12.0').replace('−1,20','−2,50')+'\nЛестница: наблюдение WS 100 мс, дополнительная сверка ≤2/сек, только при новой ступени/подтверждении.'
                 if self.hybrid_revision==121:msg=msg.replace('V11.7','V12.1').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35','$100/$200/$400, доборы: 3% от входа и ещё 5% от второго лимита; стоп −50 после третьего уровня; лестница 0,3% чистыми')+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
                 if self.hybrid_revision==122:msg=msg.replace('V11.7','V12.2').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.grid122_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
-                if self.hybrid_revision==124:msg=msg.replace('V11.7','V12.4').replace('Вход: 1–3 кружка без ограничения процента импульса или отдельных квот.','Вход: только 1 кружок, по направлению сигнала.').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.fixed124_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
+                if self.hybrid_revision==124:msg=msg.replace('V11.7','V12.4').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.fixed124_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
                 if self.hybrid_revision==123:msg=msg.replace('V11.7','V12.3.1').replace('$200, Market Reduce Only −1,20, без таймстопа/добора; лестница +0,35',self.grid123_text())+'\nНаблюдение WS 100 мс; обычная и адресная сверка.'
             elif self.hybrid_revision==116:
                 msg=msg.replace('Фильтр спреда выключен.','WS: поток ≥60%, направление, глубина, откат и спред ≤0,10%.').replace('Market Reduce Only −2,40','Market Reduce Only −1,00')
                 msg+='\n'+(self.impulse_feed.status() if self.impulse_feed else 'WS импульс: недоступен')
+            if self.signal_source=='bybit':
+                msg=msg.replace('@'+SOURCE+' · V12.4','Bybit WS · MOMENTUM V12.4').replace('Вход: 1–3 кружка без ограничения процента импульса или отдельных квот.','Вход: скачок ≥3% в любом направлении за ≤7 минут; MOMENTUM по импульсу; Innovation Zone исключена.').replace('WS-фильтр входа выключен, фильтр спреда выключен.','Telegram-канал не используется; фильтр спреда выключен.')
+                if self.source_status:msg+='\n'+self.source_status()
             msg+='\n'+self.status_lines()
             rc={k:v-baseline.get('retry_counts',{}).get(k,0) for k,v in self.s['retry_counts'].items()}
             msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)-baseline.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
@@ -2559,7 +2644,7 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+' · только 1 кружок · оборот ≥750 тыс. · WS 100 мс.'
+        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+(' · Bybit WS ≥3% за ≤7 мин · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.')
         if self.hybrid_revision==123:return f'🤖 Impulse DEMO V12.3.1 · CROSS\n{self.status_lines()}\n×5 · '+self.grid123_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==122:return f'🤖 Impulse DEMO V12.2 · CROSS\n{self.status_lines()}\n×5 · '+self.grid122_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==121:return f"🤖 Impulse DEMO V12.1 · CROSS\n{self.status_lines()}\n×5 · 4 общих слота · 1–3 кружка · повтор ≤3 сек пропускается · $100/$200/$400 · оборот ≥750 тыс. · стоп −50 после третьего уровня · лестница 0,3% без потолка · WS наблюдение 100 мс · старые циклы сохранены"

@@ -15,7 +15,7 @@ class ConfigTests(unittest.TestCase):
         v=self.values();del v['RAILWAY_VOLUME_MOUNT_PATH']
         with patch.dict(os.environ,v,clear=True):
             with self.assertRaisesRegex(RuntimeError,'Volume'):Config()
-    def test_missing_session(self):
-        v=self.values();del v['TG_STRING_SESSION']
-        with patch.dict(os.environ,v,clear=True):
-            with self.assertRaisesRegex(RuntimeError,'TG_STRING_SESSION'):Config()
+    def test_telegram_reader_credentials_no_longer_required(self):
+        v=self.values()
+        for key in ('TG_STRING_SESSION','TG_API_ID','TG_API_HASH'):v.pop(key)
+        with patch.dict(os.environ,v,clear=True):self.assertEqual(Config().admin,22)

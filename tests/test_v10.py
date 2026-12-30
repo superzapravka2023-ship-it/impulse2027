@@ -132,7 +132,7 @@ class V10Tests(unittest.TestCase):
         t=self.opened();self.assertEqual(len(self.notes),1)
         st=self.api.os[t['stop_link']];res=self.finish(t,t['stop_link'],D(st['triggerPrice'])*(1-STOP_SLIP),True)
         self.assertTrue(res['hard_stop_exit']);self.assertEqual(len(self.notes),2)
-        self.assertIn('🔴 STOP-LOSS',self.notes[1]);self.assertIn('Чистый PnL',self.notes[1])
+        self.assertIn('🛑 STOP-LOSS',self.notes[1]);self.assertIn('Чистый PnL',self.notes[1])
         self.assertLess(D(res['pnl']),0)
     def test_pos_protection_take_notification(self):
         t=self.opened();self.set_quote_for_net(t,'2.18');self.e.tick();self.e.tick()

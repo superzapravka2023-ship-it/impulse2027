@@ -30,6 +30,8 @@ class Store:
             # Intentional rebind DEMO→LIVE: clear live cycle state, keep closed/blacklist history.
             self.data['account']=fingerprint
             self.data['enabled']=False
+            self.data['run_requested']=False
+            self.data['btc_guard']={}
             self.data['trade']={}
             self.data['recovery']=None
             self.data['retry_pending']={}

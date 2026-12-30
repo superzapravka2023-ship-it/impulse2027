@@ -99,7 +99,7 @@ class QuoteFeed:
         # continues on authenticated DEMO REST rather than failing startup.
         try:from websockets.sync.client import connect
         except ImportError:
-            LOG.warning('MARKET_WS dependency unavailable; DEMO REST fallback')
+            LOG.warning('MARKET_WS dependency unavailable; REST fallback')
             return
         delay=1
         while not self._stop.is_set():
@@ -108,7 +108,7 @@ class QuoteFeed:
             try:
                 # Public ONLY. Never send DEMO keys to public mainnet URL.
                 with connect(PUBLIC_URL,open_timeout=5,close_timeout=1,ping_interval=20,ping_timeout=10,max_size=262144,max_queue=64) as ws:
-                    self.begin();LOG.info('MARKET_WS connected (public quotes only; all trade requests DEMO REST)')
+                    self.begin();LOG.info('MARKET_WS connected (public quotes only; trade requests handled separately)')
                     sent=set();subscribed_at={};last_ping=self._mono();last_rx=last_ping;connected_at=last_ping
                     while not self._stop.is_set():
                         desired=self.desired()
@@ -149,7 +149,7 @@ class QuoteFeed:
                         self.ingest(msg)
             except Exception as e:
                 if not self._stop.is_set() and self._mono()-self._last_error_log>=30:
-                    LOG.warning('MARKET_WS unavailable (%s); DEMO REST fallback, reconnect in %ss',type(e).__name__,delay)
+                    LOG.warning('MARKET_WS unavailable (%s); REST fallback, reconnect in %ss',type(e).__name__,delay)
                     self._last_error_log=self._mono()
             finally:self.end()
             self._stop.wait(delay);delay=min(delay*2,30)

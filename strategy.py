@@ -16,10 +16,9 @@ V117_LOSS_FLOOR=D('-1.20')
 V118_LOSS_FLOOR=D('-6.00')
 V119_LOSS_FLOOR=D('-1.30')
 V120_LOSS_FLOOR=D('-2.50')
-V124_LOSS_FLOOR=D('-5.00') # Momentum: fixed -5 for new trades, follow signal
-V124_LOSS_FLOOR_FADE3=D('-3.00') # preserve preceding open FADE cycles
-V124_LOSS_FLOOR_FADE10=D('-10.00') # preserve open cycles from preceding archive
-V124_LOSS_FLOOR_FADE5=D('-5.00') # existing FADE cycles keep their original floor
+BYBIT_IMPULSE_WINDOW_SECONDS=420 # seven-minute rolling window, immediate crossing
+BYBIT_IMPULSE_THRESHOLD_PCT=D('3')
+V124_LOSS_FLOOR=D('-5.00') # MOMENTUM: fixed -5 USDT per trade
 V124_LOSS_FLOOR_LEGACY=D('-.75') # older open cycles
 V124_LOSS_FLOOR_PREV=D('-1.00') # previous floors still valid for open cycles
 V124_LOSS_FLOOR_TIGHT=D('-.35') # prior tight-stop experiment
@@ -32,7 +31,7 @@ V124_BE_FLOOR=D('0')
 # Burst limit for new V12.4 entries (wave control).
 V124_ENTRY_BURST_WINDOW=60
 V124_ENTRY_BURST_MAX=2
-V124_BLACKLIST_SECONDS=0  # post-stop temporary ticker ban disabled
+V124_BLACKLIST_SECONDS=6*3600  # 6h after hard stop-loss
 BTC_GUARD_SYMBOL='BTCUSDT'
 BTC_GUARD_WINDOW_MIN=15
 BTC_GUARD_MOVE_PCT=D('1.5')  # |move| over window triggers pause
@@ -51,7 +50,6 @@ GRID_LEVELS=tuple(map(D,('.30','.60','.80','.95','1','1.10','1.20','1.40')))
 GRID_ADDS=((D('200'),D('.03')),(D('400'),D('.05')))
 V117_DUPLICATE_SECONDS=3
 V117_CIRCLES=(1,2,3)
-V124_CIRCLES=(1,) # momentum: only one circle
 HYBRID_GAP=D('.10')
 HYBRID_CUSHION=D('.04')
 HYBRID_LEVELS=tuple(map(D,('.60','.80','.95','1.00','1.10','1.20','1.40')))
@@ -84,6 +82,17 @@ AVERAGE_MOVE=D('0.02')
 SOURCE='Impulse_ITradingBot'
 PATTERN=re.compile(r'([🟢🔴](?:[\s\ufe0f]*[🟢🔴])*)[\s\ufe0f]+([^\W_]+USDT)\s+(up|down)\s+to\s+([+-]?\d+(?:\.\d+)?)%',re.I)
 
+def allowed_crypto_perpetual(row):
+    """Require authoritative ordinary crypto classification for new entries.
+    Missing/malformed symbolType is not proof of Main Board status.
+    """
+    return (isinstance(row,dict) and row.get('status')=='Trading'
+            and row.get('contractType')=='LinearPerpetual'
+            and row.get('settleCoin')=='USDT'
+            and row.get('symbolType')==''
+            and not row.get('isPreListing')
+            and str(row.get('innovation','0'))!='1')
+
 def dec(v):
     return D(str(v)) if v not in ('',None) else ZERO
 
@@ -91,7 +100,7 @@ def cycle_loss_floor(trade):
     # Validate historical values before migration and the current persisted floor.
     floor=dec(trade.get('loss_floor',LOSS_FLOOR))
     if trade.get("fixed_v124") is True:
-        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120","grid_v121","grid_v122","grid_v123","timer_only","avg_link")) or floor not in (V124_LOSS_FLOOR,V124_LOSS_FLOOR_FADE3,V124_LOSS_FLOOR_FADE10,V124_LOSS_FLOOR_FADE5,V124_LOSS_FLOOR_PREV,V124_LOSS_FLOOR_LEGACY,V124_LOSS_FLOOR_TIGHT):raise ValueError("Некорректный стоп V12.4")
+        if trade.get("fixed_v115") is not True or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120","grid_v121","grid_v122","grid_v123","timer_only","avg_link")) or floor not in (V124_LOSS_FLOOR,V124_LOSS_FLOOR_PREV,V124_LOSS_FLOOR_LEGACY,V124_LOSS_FLOOR_TIGHT):raise ValueError("Некорректный стоп V12.4")
         return floor
     if trade.get("grid_v123") is True:
         if trade.get("grid_v121") is not True or trade.get("grid_v122") or trade.get("fixed_v115") is not True or floor!=GRID123_LOSS_FLOOR or any(trade.get(k) for k in ("fixed_v116","fixed_v117","fixed_v118","fixed_v119","fixed_v120")):raise ValueError("Некорректная сетка V12.3")
@@ -146,6 +155,11 @@ class Signal:
     epoch:float
     message_id:int
     index:int
+    source:str="telegram"
+    window_seconds:float=0.0
+    start_price:str=""
+    end_price:str=""
+    source_generation:int=0
 
 def parse(text,epoch,message_id):
     out=[]
