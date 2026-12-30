@@ -989,7 +989,7 @@ class Engine:
         last=t.get('negative_last_seen')
         return last is not None and 0<=time.monotonic()-last<=(HYBRID_MAX_SAMPLE_GAP if self.is_hybrid(t) else MAX_NEGATIVE_SAMPLE_GAP)
     def stall_observe(self,t,q,cash,quote):
-        # Primary V12.4 exit: no impulse → market close (not the catastrophe -5 stop).
+        # Primary V12.4 exit: no impulse → market close (not the catastrophe exchange stop).
         if not STALL_ENABLED or t.get('stall_due') or t.get('timer_exit_links'):return
         conf=dec(t.get('confirmed_floor'))
         if conf>ZERO:return  # impulse active, ladder owns it
@@ -2452,7 +2452,7 @@ class Engine:
             self.save();return '⏸ Новые входы остановлены вручную. Автовосстановление отключено до «Старт». Тейки и защита открытых позиций продолжают обслуживаться.'
         if text in ('💰 Баланс','/balance'):
             w=self.api.wallet()
-            return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · стоп −5 · до 3 слотов (риск ≈ −15 USDT).\nCross: общая маржа; стоп не зависит от размера счёта.")
+            return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · стоп {fmt(V124_LOSS_FLOOR)} · до 3 слотов (риск ≈ {fmt(V124_LOSS_FLOOR*V124_CAPACITY)} USDT).\nCross: общая маржа; стоп не зависит от размера счёта.")
         if text in ('📂 Позиции','/positions'):
             pos=self.api.positions()
             if not pos:return '📂 Открытых позиций нет.\n'+self.status_lines()

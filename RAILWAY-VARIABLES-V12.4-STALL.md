@@ -2,7 +2,7 @@
 
 ## Режим
 - FADE: сигнал long→short, short→long
-- Стоп −5.00, stall OFF, 3 слота
+- Стоп новых сделок −10.00, stall OFF, 3 слота
 - Blacklist 6ч после hard stop-loss по тикеру
 - BTC guard: |move| ≥ 1.5% за 15 мин → пауза; ≤ 0.6% → авто-старт
 - TAKE: внизу P&L сутки + неделя (Минск)

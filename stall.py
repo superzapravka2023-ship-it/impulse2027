@@ -4,7 +4,7 @@ Not a blind timer. After an observation window, if there is still no confirmed
 ladder rung and net PnL never reached the "impulse started" threshold, exit.
 
 A confirmed ladder floor (>0) means impulse is active — stall never fires.
-Catastrophe exchange stop (-5) is separate and only for bot/API failure.
+Catastrophe exchange stop (configured per cycle) is separate and only for bot/API failure.
 
 Tunable by Railway env vars.
 """
