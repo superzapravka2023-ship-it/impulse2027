@@ -73,7 +73,8 @@ class Bybit:
         rows=self.call('/v5/account/wallet-balance',{'accountType':'UNIFIED','coin':'USDT'}).get('list',[])
         if not rows:raise RuntimeError('No unified account wallet')
         a=rows[0];coins=a.get('coin',[]);u=next((i for i in coins if i.get('coin')=='USDT'),{})
-        return {'equity':str(u.get('equity') or a.get('totalEquity') or 0),'wallet':str(u.get('walletBalance') or 0),'available':a.get('totalAvailableBalance') or None}
+        raw=a.get('totalEquity')
+        return {'equity':str(u.get('equity') or a.get('totalEquity') or 0),'account_equity':str(raw) if raw not in (None,'') else '', 'equity_verified':raw not in (None,''),'wallet':str(u.get('walletBalance') or 0),'available':a.get('totalAvailableBalance') or None}
     def positions(self):
         return [p for p in self.pages('/v5/position/list',{'category':'linear','settleCoin':'USDT','limit':200}) if dec(p.get('size'))>0]
     def orders(self):
