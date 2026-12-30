@@ -1984,13 +1984,13 @@ class Engine:
                     until=self.blacklist_add(sym)
                     hrs=max(1,int((until-time.time())/3600+0.5))
                     bl_note=f'\n🚫 Blacklist {hrs}ч — новые входы по тикеру закрыты'
-                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+bl_note,kind='stop')
+                self.push(f"🔴 STOP-LOSS · {sym}\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+bl_note,kind='stop')
             elif cash>=ZERO:
                 stage=dec(t.get('confirmed_floor'))
                 final=V10_FINAL_TARGET if v>=10 else (FINAL_TARGET if v>=8 else TARGET)
                 tp_fill=any(e.get('orderLinkId') in t.get('tp_links',[]) for e in exit_exec)
                 how='Ручное закрытие' if manual else (f'Финальный тейк {final:.2f}' if tp_fill and not result['protective_exit'] else (f'Защищённая ступень {stage:+.2f}' if result['protective_exit'] and stage>ZERO else ('Защитный выход: ступень не подтверждена' if result['protective_exit'] else 'Закрытие позиции')))
-                self.push(f"💰 TAKE · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+self.take_pnl_footer(),kind='take')
+                self.push(f"💰 TAKE · {sym} 🍾💵\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+self.take_pnl_footer(),kind='take')
             else:
                 self.push(f"ℹ️ Закрыта {sym} {direction}: PnL {cash:+.4f} USDT; не классический стоп {fmt(cycle_loss_floor(t))}; manual={manual} protective={result['protective_exit']} floor={t.get('floor_goal')}")
             return
@@ -2020,7 +2020,7 @@ class Engine:
             if t.get('is_retry'):self.s['retry_counts']['filled']+=1
             self.save()
             direction='LONG' if t['side']=='Buy' else 'SHORT'
-            mark='🟢' if t['side']=='Buy' else '🔴'
+            mark='➡️'
             v=t.get('strategy_version',7)
             display_v=self.display_version(t)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
@@ -2030,7 +2030,7 @@ class Engine:
                 timer_label=f' · FADE против {sig_dir} · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
             if t.get('grid_v121'):
                 sizes,_=grid_policy(t);timer_label=' · сетка $'+'/'.join(fmt(v) for v in sizes)+' · стоп '+fmt(cycle_loss_floor(t))+' после третьего уровня'
-            self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
+            self.push(f"{mark} ВХОД · {sym} {direction}\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
