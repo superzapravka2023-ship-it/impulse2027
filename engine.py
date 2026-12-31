@@ -113,10 +113,14 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     def fixed124_text(self):
         if self.quick_zero_mode:return 'SCALP · 3 слота · $100 · быстрый Market выход при PnL ≤0 · equity STOP $50 · импульс ≥0,5%/60с · без Innovation · лестница +0,10'
-        return 'SCALP EARLY · 7 слотов · $100 · ×10 · стоп −5 · ≥0,35%/25с · confirm 2с · 1m×3 · orderbook · |24h|<45% · лестница +0,10 · BE'
+        return 'FADE EARLY · 7 слотов · $100 · ×10 · стоп −5 · ≥0,35%/25с · long→short · orderbook под вход · |24h|<45% · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def entry_side(self,signal_side):
-        """All new cycles follow the impulse direction."""
+        """FADE: invert impulse — signal Buy → Sell, signal Sell → Buy."""
+        if signal_side=='Buy':
+            return 'Sell'
+        if signal_side=='Sell':
+            return 'Buy'
         return signal_side
     def mode_label(self):
         return getattr(self,'trading_mode',None) or getattr(self.api,'mode','DEMO')
@@ -609,9 +613,10 @@ class Engine:
             book=self.api.orderbook(sig.symbol, ORDERBOOK_LIMIT)
             bids=book.get('b') or book.get('bids') or []
             asks=book.get('a') or book.get('asks') or []
-            ok_book, detail, bid_sz, ask_sz = orderbook_supports(sig.side, bids, asks)
+            # Book must support the *entry* side (already faded), not the signal.
+            ok_book, detail, bid_sz, ask_sz = orderbook_supports(trade_side, bids, asks)
             if not ok_book:
-                self.skip('Стакан против импульса', sig, f'{detail} bid={bid_sz} ask={ask_sz}');return
+                self.skip('Стакан против входа (fade)', sig, f'{detail} bid={bid_sz} ask={ask_sz}');return
         except Exception as e:
             # Fail-open on transport: do not block all entries if public OB is down.
             LOG.warning('ORDERBOOK skip-check failed %s: %s', sig.symbol, type(e).__name__)
@@ -684,7 +689,7 @@ class Engine:
             self.skip('Сигнал устарел после проверки equity',sig);return
         # Persist reservation prior to sending, with deterministic exchange id.
         base=link_id(sig);link=base+'e'
-        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=False,direct_momentum_v124=(self.hybrid_revision==124 and sig.source=='bybit'),circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
+        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=True,direct_momentum_v124=False,circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
              entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
              minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
              maxlimit=str(qdata.get('maxOrderQty','0')),maxmarket=str(qdata.get('maxMktOrderQty','0')),maker=str(maker),fee_verified=verified,

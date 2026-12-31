@@ -1,19 +1,18 @@
-# SCALP EARLY — ride the impulse (0.35% / 25s)
+# FADE EARLY — counter impulse (0.35% / 25s)
 
-Goal: enter near the **start** of a micro-move, not after 0.7% is already gone.
+Signal detects early micro-move; **entry is inverted**.
+
+| Signal | Entry |
+|--------|--------|
+| Long (Buy impulse) | **Short** |
+| Short (Sell impulse) | **Long** |
+
+Orderbook filter uses **entry** side (not signal).
 
 | Param | Value |
 |-------|-------|
-| Window | 25 s |
-| Threshold | ≥ 0.35% |
-| Max (late skip) | > 0.85% |
-| Confirm | 2 s hold after threshold |
-| Volume | window turnover ≥ EMA |
-| 1m trend | 3 minutes, flat OK |
-| Orderbook | depth leans with signal |
-| 24h | \|move\| ≥ 45% skip |
-| Stop | −5 USDT |
-| Ladder | +0.10 → +0.25 → … |
+| Window / threshold | 25 s / ≥0.35% |
+| Max late skip | >0.85% |
+| Confirm | 2 s |
+| Stop / ladder | −5 / +0.10… |
 | Slots / lev | 7 / ×10 |
-
-Direction: with impulse (long→long, short→short).

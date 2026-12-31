@@ -18,6 +18,7 @@ V119_LOSS_FLOOR=D('-1.30')
 V120_LOSS_FLOOR=D('-2.50')
 BYBIT_IMPULSE_WINDOW_SECONDS=25 # early impulse: short window to ride the move
 BYBIT_IMPULSE_THRESHOLD_PCT=D('0.35') # fire on ≥0.35% (start of move, not after 0.7%)
+# Entry is FADE: signal Buy→Sell, signal Sell→Buy (see engine.entry_side).
 BYBIT_IMPULSE_MAX_PCT=D('0.85') # already >0.85% in window → late, skip
 MAX_24H_MOVE_PCT=D('45') # |price24hPcnt| ≥ this → skip daily pump/dump
 TREND_ALIGN_MINUTES=3  # mild 1m alignment (flat OK; only clear counter blocked)
