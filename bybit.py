@@ -117,7 +117,9 @@ class Bybit:
         if quote is not None:return quote
         return {**self.ticker(s),'_source':'REST'}
     def leverage(self,s):
-        self.call('/v5/position/set-leverage',{'category':'linear','symbol':s,'buyLeverage':'5','sellLeverage':'5'},True,allow=(110043,))
+        from strategy import LEVERAGE
+        lev=str(int(LEVERAGE))
+        self.call('/v5/position/set-leverage',{'category':'linear','symbol':s,'buyLeverage':lev,'sellLeverage':lev},True,allow=(110043,))
     def fee(self,s):
         try:
             r=self.call('/v5/account/fee-rate',{'category':'linear','symbol':s}).get('list',[])

@@ -15,18 +15,25 @@ from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from market_ws import PUBLIC_URL, SYMBOL
-from strategy import Signal, allowed_crypto_perpetual, BYBIT_IMPULSE_WINDOW_SECONDS, BYBIT_IMPULSE_THRESHOLD_PCT
+from strategy import (
+    Signal, allowed_crypto_perpetual,
+    BYBIT_IMPULSE_WINDOW_SECONDS, BYBIT_IMPULSE_THRESHOLD_PCT, BYBIT_IMPULSE_MAX_PCT,
+    BYBIT_IMPULSE_CONFIRM_SECONDS, BYBIT_IMPULSE_VOLUME_RATIO,
+)
 
 LOG = logging.getLogger('impulse')
 INSTRUMENTS_URL = 'https://api.bybit.com/v5/market/instruments-info'
 WINDOW_MS = BYBIT_IMPULSE_WINDOW_SECONDS * 1000
 THRESHOLD = BYBIT_IMPULSE_THRESHOLD_PCT / 100
+MAX_PCT = BYBIT_IMPULSE_MAX_PCT
+CONFIRM_MS = int(BYBIT_IMPULSE_CONFIRM_SECONDS * 1000)
+VOLUME_RATIO = BYBIT_IMPULSE_VOLUME_RATIO
 MAX_SOURCE_AGE_MS = 2500
 MAX_FUTURE_MS = 1000
 MAX_SHARD_SILENCE = 20.0
 SHARD_SIZE = 100
 UNIVERSE_REFRESH = 900
-MAX_POINTS_PER_SYMBOL = 1200
+MAX_POINTS_PER_SYMBOL = 1400
 
 @dataclass(frozen=True)
 class Crossing:
@@ -38,20 +45,52 @@ class Crossing:
     end_price: Decimal
 
 class RollingImpulse:
-    """O(1) amortized extrema; one event per upward/downward threshold crossing.
+    """Extrema in WINDOW_MS; emit after CONFIRM_MS hold; volume filter via turnover EMA.
 
-    Rearm a direction only once its rolling change falls below the threshold.
-    The current tick is compared to earlier prices within the impulse window (~60s).
+    1) First cross of THRESHOLD arms a pending signal (does not publish yet).
+    2) For CONFIRM_MS the move must stay active; mild pullback allowed.
+    3) On confirm: percent must be <= MAX_PCT and window turnover delta >= EMA.
+    Rearm only after rolling change falls back below THRESHOLD.
     """
     def __init__(self):
         self.lows = deque()
         self.highs = deque()
+        self.vol = deque()  # (ts, turnover24h)
+        self.ticks = deque()  # ts of price updates in window
         self.last_ms = None
         self.last_price = None
         self.up_active = False
         self.down_active = False
+        self.pending = None  # dict side/start_ms/start_price/armed_ms/peak
+        self.vol_ema = None
 
-    def feed(self, ts, price):
+    def _trim(self, ts):
+        cutoff = ts - WINDOW_MS
+        while self.lows and self.lows[0][0] < cutoff: self.lows.popleft()
+        while self.highs and self.highs[0][0] < cutoff: self.highs.popleft()
+        while self.vol and self.vol[0][0] < cutoff: self.vol.popleft()
+        while self.ticks and self.ticks[0] < cutoff: self.ticks.popleft()
+
+    def _window_vol(self):
+        if len(self.vol) < 2: return None
+        return self.vol[-1][1] - self.vol[0][1]
+
+    def _volume_ok(self):
+        wv = self._window_vol()
+        if wv is None:
+            # No turnover in feed: require enough ticker activity in the window.
+            return len(self.ticks) >= 12
+        if wv < 0: wv = Decimal(0)
+        if self.vol_ema is None:
+            self.vol_ema = wv
+            return wv > 0 and len(self.ticks) >= 8
+        # EMA of window turnover deltas; require at/above average ("with money").
+        self.vol_ema = self.vol_ema * Decimal('0.9') + wv * Decimal('0.1')
+        if self.vol_ema <= 0:
+            return len(self.ticks) >= 12
+        return wv >= self.vol_ema * VOLUME_RATIO
+
+    def feed(self, ts, price, turnover=None):
         if not isinstance(ts, int) or isinstance(ts, bool):
             return None
         try: price = Decimal(str(price))
@@ -62,41 +101,82 @@ class RollingImpulse:
             return None
         if self.last_ms == ts and self.last_price == price:
             return None
-        cutoff = ts - WINDOW_MS
-        for d in (self.lows, self.highs):
-            while d and d[0][0] < cutoff: d.popleft()
+
+        self._trim(ts)
+        if turnover is not None:
+            try:
+                tv = Decimal(str(turnover))
+                if tv.is_finite() and tv >= 0:
+                    if not self.vol or self.vol[-1][0] != ts:
+                        self.vol.append((ts, tv))
+            except (InvalidOperation, TypeError, ValueError):
+                pass
+        self.ticks.append(ts)
+
         if not self.lows or not self.highs:
             self.up_active = self.down_active = False
+            self.pending = None
+
         up = (price / self.lows[0][1] - 1) if self.lows else Decimal(0)
         down = (1 - price / self.highs[0][1]) if self.highs else Decimal(0)
         up_now, down_now = up >= THRESHOLD, down >= THRESHOLD
-        candidates = []
-        if up_now and not self.up_active:
-            old_t, old_p = self.lows[0]
-            candidates.append(Crossing('Buy', up * 100, old_t, old_p, ts, price))
-        if down_now and not self.down_active:
-            old_t, old_p = self.highs[0]
-            candidates.append(Crossing('Sell', down * 100, old_t, old_p, ts, price))
-        # Avoid simultaneous conflicting signals: choose the direction
-        # of the current price move, otherwise the larger crossing.
+
         result = None
-        if len(candidates) == 1: result = candidates[0]
-        elif candidates:
-            if self.last_price is not None and price != self.last_price:
-                wanted = 'Buy' if price > self.last_price else 'Sell'
-                result = next(c for c in candidates if c.side == wanted)
-            else: result = max(candidates, key=lambda c: c.percent)
+
+        # Manage pending confirmation
+        if self.pending is not None:
+            side = self.pending['side']
+            active = up_now if side == 'Buy' else down_now
+            peak = self.pending['peak']
+            if side == 'Buy':
+                if price > peak: self.pending['peak'] = price
+                # Fail if move dies or hard pullback >35% of threshold from peak
+                pull = (self.pending['peak'] - price) / self.pending['peak'] if self.pending['peak'] else Decimal(0)
+            else:
+                if price < peak: self.pending['peak'] = price
+                pull = (price - self.pending['peak']) / self.pending['peak'] if self.pending['peak'] else Decimal(0)
+            if not active or pull > THRESHOLD * Decimal('0.5'):
+                self.pending = None
+            elif ts - self.pending['armed_ms'] >= CONFIRM_MS:
+                pct = (up * 100) if side == 'Buy' else (down * 100)
+                if pct <= MAX_PCT and self._volume_ok():
+                    sp = self.pending['start_price']
+                    st = self.pending['start_ms']
+                    result = Crossing(side, pct, st, sp, ts, price)
+                self.pending = None
+
+        # Arm new pending only if none and direction freshly crossed
+        if result is None and self.pending is None:
+            candidates = []
+            if up_now and not self.up_active and self.lows:
+                old_t, old_p = self.lows[0]
+                candidates.append(('Buy', old_t, old_p, up * 100))
+            if down_now and not self.down_active and self.highs:
+                old_t, old_p = self.highs[0]
+                candidates.append(('Sell', old_t, old_p, down * 100))
+            chosen = None
+            if len(candidates) == 1:
+                chosen = candidates[0]
+            elif candidates:
+                if self.last_price is not None and price != self.last_price:
+                    wanted = 'Buy' if price > self.last_price else 'Sell'
+                    chosen = next((c for c in candidates if c[0] == wanted), max(candidates, key=lambda c: c[3]))
+                else:
+                    chosen = max(candidates, key=lambda c: c[3])
+            if chosen is not None and chosen[3] <= MAX_PCT:
+                side, st, sp, _ = chosen
+                self.pending = dict(side=side, start_ms=st, start_price=sp, armed_ms=ts, peak=price)
+
         self.up_active, self.down_active = up_now, down_now
         while self.lows and self.lows[-1][1] >= price: self.lows.pop()
         while self.highs and self.highs[-1][1] <= price: self.highs.pop()
         self.lows.append((ts, price)); self.highs.append((ts, price))
         self.last_ms, self.last_price = ts, price
-        # The exchange sends ticker updates at ~100ms. Bound abnormal input
-        # without silently changing the window; reset and begin fresh.
-        if max(len(self.lows), len(self.highs)) > MAX_POINTS_PER_SYMBOL:
-            self.__init__()
-            return None
+        if self.lows and (ts - self.lows[0][0] > WINDOW_MS * 3):
+            self.lows.clear(); self.highs.clear(); self.pending = None
+            self.up_active = self.down_active = False
         return result
+
 
 def load_universe(open_url=urllib.request.urlopen):
     """Paginate public instruments; only currently tradable USDT perpetuals."""
@@ -170,10 +250,11 @@ class TickerShard:
         try: price=Decimal(str(data.get('lastPrice',self.prices.get(s))))
         except (InvalidOperation,TypeError,ValueError):return None
         if not price.is_finite() or price<=0:return None
+        turnover=data.get('turnover24h')
         if kind=='snapshot':self.snapshots.add(s)
         self.latest[s]=(ts,cs);self.prices[s]=price
         win=self.windows.setdefault(s,RollingImpulse())
-        cross=win.feed(ts,price)
+        cross=win.feed(ts,price,turnover=turnover)
         return (s,cross) if cross is not None else None
 
 class DirectScanner:
