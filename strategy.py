@@ -21,6 +21,9 @@ BYBIT_IMPULSE_THRESHOLD_PCT=D('0.7') # fire on ≥0.7% move in window
 BYBIT_IMPULSE_MAX_PCT=D('1.0') # skip if already >1% (tail)
 BYBIT_IMPULSE_CONFIRM_SECONDS=2 # 1–3s band; hold after threshold before signal
 BYBIT_IMPULSE_VOLUME_RATIO=D('1.0') # window turnover delta ≥ EMA average
+ORDERBOOK_LIMIT=50
+ORDERBOOK_BAND_PCT=D('0.003')  # ±0.3% from mid for depth sum
+ORDERBOOK_MIN_RATIO=D('1.15')  # bid/ask (long) or ask/bid (short)
 V124_LOSS_FLOOR=D('-5.00') # legacy positions only
 ACCOUNT_EQUITY_FLOOR=D('50')
 QUICK_EXIT_NET_FLOOR=D('0')
@@ -86,6 +89,60 @@ STOP_CUSHION=D('.02')
 AVERAGE_MOVE=D('0.02')
 SOURCE='Impulse_ITradingBot'
 PATTERN=re.compile(r'([🟢🔴](?:[\s\ufe0f]*[🟢🔴])*)[\s\ufe0f]+([^\W_]+USDT)\s+(up|down)\s+to\s+([+-]?\d+(?:\.\d+)?)%',re.I)
+
+
+def orderbook_supports(side, bids, asks, band_pct=None, min_ratio=None):
+    """True if near-mid depth leans with the impulse side.
+
+    side: 'Buy' (long) or 'Sell' (short).
+    bids/asks: sequences of [price, size] from Bybit orderbook (best first).
+    Long needs bid_depth/ask_depth >= min_ratio within ±band of mid.
+    Short needs the inverse. Empty/invalid book → False (fail closed).
+    """
+    band = ORDERBOOK_BAND_PCT if band_pct is None else dec(band_pct)
+    ratio_need = ORDERBOOK_MIN_RATIO if min_ratio is None else dec(min_ratio)
+    try:
+        b0 = dec(bids[0][0]); a0 = dec(asks[0][0])
+    except (IndexError, TypeError, ValueError, KeyError):
+        return False, 'empty', ZERO, ZERO
+    if b0 <= ZERO or a0 <= ZERO or a0 < b0:
+        return False, 'cross/empty', ZERO, ZERO
+    mid = (b0 + a0) / 2
+    lo = mid * (1 - band)
+    hi = mid * (1 + band)
+    bid_sz = ZERO
+    ask_sz = ZERO
+    for row in bids or []:
+        try:
+            p, q = dec(row[0]), dec(row[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if p < lo:
+            break
+        if p <= mid * (1 + band):  # still near
+            bid_sz += q
+    for row in asks or []:
+        try:
+            p, q = dec(row[0]), dec(row[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if p > hi:
+            break
+        if p >= mid * (1 - band):
+            ask_sz += q
+    if bid_sz <= ZERO and ask_sz <= ZERO:
+        return False, 'zero_depth', bid_sz, ask_sz
+    if side == 'Buy':
+        if ask_sz <= ZERO:
+            return True, 'ask_empty', bid_sz, ask_sz
+        r = bid_sz / ask_sz
+        return (r >= ratio_need), f'bid/ask={r:.2f}', bid_sz, ask_sz
+    if side == 'Sell':
+        if bid_sz <= ZERO:
+            return True, 'bid_empty', bid_sz, ask_sz
+        r = ask_sz / bid_sz
+        return (r >= ratio_need), f'ask/bid={r:.2f}', bid_sz, ask_sz
+    return False, 'side', bid_sz, ask_sz
 
 def allowed_crypto_perpetual(row):
     """Require authoritative ordinary crypto classification for new entries.

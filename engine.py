@@ -113,7 +113,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     def fixed124_text(self):
         if self.quick_zero_mode:return 'SCALP · 3 слота · $100 · быстрый Market выход при PnL ≤0 · equity STOP $50 · импульс ≥0,5%/60с · без Innovation · лестница +0,10'
-        return 'SCALP · 7 слотов · $100 · ×10 · стоп −5 · импульс ≥0,7% / ≤70с · confirm 2с · vol≥avg · long+short · лестница +0,10 · BE'
+        return 'SCALP · 7 слотов · $100 · ×10 · стоп −5 · ≥0,7%/70с · confirm 2с · vol≥avg · orderbook · long+short · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def entry_side(self,signal_side):
         """All new cycles follow the impulse direction."""
@@ -603,6 +603,18 @@ class Engine:
                 self.skip('Импульс уже >'+fmt(BYBIT_IMPULSE_MAX_PCT)+'% (хвост)',sig,f'{sig.percent}%');return
         except Exception:
             pass
+        # REST orderbook gate: near-mid depth must lean with the impulse (~50–200ms).
+        try:
+            from strategy import ORDERBOOK_LIMIT, orderbook_supports
+            book=self.api.orderbook(sig.symbol, ORDERBOOK_LIMIT)
+            bids=book.get('b') or book.get('bids') or []
+            asks=book.get('a') or book.get('asks') or []
+            ok_book, detail, bid_sz, ask_sz = orderbook_supports(sig.side, bids, asks)
+            if not ok_book:
+                self.skip('Стакан против импульса', sig, f'{detail} bid={bid_sz} ask={ask_sz}');return
+        except Exception as e:
+            # Fail-open on transport: do not block all entries if public OB is down.
+            LOG.warning('ORDERBOOK skip-check failed %s: %s', sig.symbol, type(e).__name__)
         maker,taker,verified=self.api.fee(sig.symbol)
         if maker<ZERO:maker=ZERO
         qdata=ins['lotSizeFilter'];tick=dec(ins['priceFilter']['tickSize'])

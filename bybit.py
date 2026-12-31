@@ -100,6 +100,23 @@ class Bybit:
         a=self.call('/v5/market/tickers',{'category':'linear','symbol':s}).get('list',[])
         if not a:raise ValueError('Нет котировки')
         return a[0]
+    def orderbook(self,s,limit=50):
+        """Public orderbook (no trading keys required for the path). Fail closed on errors."""
+        import urllib.request, urllib.parse, json
+        lim = max(1, min(int(limit or 50), 200))
+        q = urllib.parse.urlencode({'category':'linear','symbol':s,'limit':str(lim)})
+        # Prefer live public book for real depth; demo book can be sparse.
+        base = LIVE_URL if self.mode == 'LIVE' else self.base_url
+        req = urllib.request.Request(base+'/v5/market/orderbook?'+q, headers={'User-Agent':'ImpulsePublicOB/1.0'})
+        try:
+            with urllib.request.urlopen(req, timeout=3) as f:
+                data = json.load(f)
+        except Exception as e:
+            raise TransportError('orderbook '+type(e).__name__, True) from e
+        if not isinstance(data, dict) or data.get('retCode') not in (0, '0', None):
+            raise ApiError(data.get('retCode') if isinstance(data, dict) else -1, data.get('retMsg','orderbook') if isinstance(data, dict) else 'orderbook')
+        result = data.get('result') or {}
+        return result
     def klines(self,s,interval='1',limit=20):
         # Public market klines; list is newest-first per Bybit V5.
         rows=self.call('/v5/market/kline',{'category':'linear','symbol':s,'interval':str(interval),'limit':str(limit)}).get('list')
