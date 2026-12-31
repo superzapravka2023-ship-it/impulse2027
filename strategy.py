@@ -19,6 +19,7 @@ V120_LOSS_FLOOR=D('-2.50')
 BYBIT_IMPULSE_WINDOW_SECONDS=70 # rolling window for micro-impulse
 BYBIT_IMPULSE_THRESHOLD_PCT=D('0.7') # fire on ≥0.7% move in window
 BYBIT_IMPULSE_MAX_PCT=D('1.0') # skip if already >1% (tail)
+MAX_24H_MOVE_PCT=D('45') # |price24hPcnt| ≥ this → skip daily pump/dump
 BYBIT_IMPULSE_CONFIRM_SECONDS=2 # 1–3s band; hold after threshold before signal
 BYBIT_IMPULSE_VOLUME_RATIO=D('1.0') # window turnover delta ≥ EMA average
 ORDERBOOK_LIMIT=50
