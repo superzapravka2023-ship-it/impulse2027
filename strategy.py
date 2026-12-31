@@ -1,5 +1,5 @@
 """Pure trading math, parser and signal rules. No network access."""
-from decimal import Decimal, ROUND_DOWN, ROUND_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_UP, InvalidOperation
 from dataclasses import dataclass
 import re, hashlib
 
@@ -20,6 +20,8 @@ BYBIT_IMPULSE_WINDOW_SECONDS=70 # rolling window for micro-impulse
 BYBIT_IMPULSE_THRESHOLD_PCT=D('0.7') # fire on ≥0.7% move in window
 BYBIT_IMPULSE_MAX_PCT=D('1.0') # skip if already >1% (tail)
 MAX_24H_MOVE_PCT=D('45') # |price24hPcnt| ≥ this → skip daily pump/dump
+TREND_ALIGN_MINUTES=3  # mild 1m alignment window (2–5m band; keep frequency)
+TREND_ALIGN_MIN_MOVE_PCT=D('0')  # skip only if 1m trend is against; 0 = flat OK
 BYBIT_IMPULSE_CONFIRM_SECONDS=2 # 1–3s band; hold after threshold before signal
 BYBIT_IMPULSE_VOLUME_RATIO=D('1.0') # window turnover delta ≥ EMA average
 ORDERBOOK_LIMIT=50
@@ -91,6 +93,36 @@ AVERAGE_MOVE=D('0.02')
 SOURCE='Impulse_ITradingBot'
 PATTERN=re.compile(r'([🟢🔴](?:[\s\ufe0f]*[🟢🔴])*)[\s\ufe0f]+([^\W_]+USDT)\s+(up|down)\s+to\s+([+-]?\d+(?:\.\d+)?)%',re.I)
 
+
+
+def micro_trend_aligned(side, rows, minutes=None, min_move_pct=None):
+    """Mild 1m trend check: allow flat, block only clear counter-move.
+
+    rows: Bybit klines newest-first [start, open, high, low, close, ...].
+    Long: close_now >= close_N_min_ago * (1 - eps) roughly via min_move_pct<=0.
+    Short: mirror. Returns (ok, detail).
+    """
+    minutes = TREND_ALIGN_MINUTES if minutes is None else int(minutes)
+    min_move = TREND_ALIGN_MIN_MOVE_PCT if min_move_pct is None else dec(min_move_pct)
+    if not isinstance(rows, list) or len(rows) <= minutes:
+        return True, 'klines_short'  # fail-open if not enough bars
+    try:
+        # index 0 ≈ current/newest; index minutes ≈ N minutes ago
+        now = dec(rows[0][4])
+        ref = dec(rows[minutes][4])
+    except (IndexError, TypeError, ValueError, InvalidOperation):
+        return True, 'klines_bad'
+    if now <= ZERO or ref <= ZERO:
+        return True, 'klines_zero'
+    chg = (now / ref - 1) * D('100')
+    if side == 'Buy':
+        # Block only if window is clearly down beyond min_move (default 0 → any drop blocks)
+        ok = chg >= -min_move if min_move > ZERO else chg >= ZERO
+        return ok, f'1m×{minutes} {chg:+.3f}%'
+    if side == 'Sell':
+        ok = chg <= min_move if min_move > ZERO else chg <= ZERO
+        return ok, f'1m×{minutes} {chg:+.3f}%'
+    return True, 'side'
 
 def orderbook_supports(side, bids, asks, band_pct=None, min_ratio=None):
     """True if near-mid depth leans with the impulse side.

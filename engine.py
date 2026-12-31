@@ -113,7 +113,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     def fixed124_text(self):
         if self.quick_zero_mode:return 'SCALP · 3 слота · $100 · быстрый Market выход при PnL ≤0 · equity STOP $50 · импульс ≥0,5%/60с · без Innovation · лестница +0,10'
-        return 'SCALP · 7 слотов · $100 · ×10 · стоп −5 · ≥0,7%/70с · confirm · vol · orderbook · |24h|<45% · лестница +0,10 · BE'
+        return 'SCALP · 7 слотов · $100 · ×10 · стоп −5 · ≥0,7%/70с · 1m×3 тренд · orderbook · |24h|<45% · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def entry_side(self,signal_side):
         """All new cycles follow the impulse direction."""
@@ -644,6 +644,15 @@ class Engine:
                     self.skip('Суточный разгон, не скальп',sig,f'{pc:.2f}% за 24ч');return
         except (InvalidOperation, ValueError, TypeError, ArithmeticError):
             pass
+        # Mild 1m micro-trend: same direction as signal over ~3 minutes (flat allowed).
+        try:
+            from strategy import TREND_ALIGN_MINUTES, micro_trend_aligned
+            rows=self.api.klines(sig.symbol,'1',max(TREND_ALIGN_MINUTES+2,6))
+            ok_tr, detail=micro_trend_aligned(sig.side, rows, TREND_ALIGN_MINUTES)
+            if not ok_tr:
+                self.skip('Минутный тренд против сигнала',sig,detail);return
+        except Exception as e:
+            LOG.warning('TREND_ALIGN check failed %s: %s',sig.symbol,type(e).__name__)
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
         p=ask if trade_side=='Buy' else bid
