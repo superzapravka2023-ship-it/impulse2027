@@ -112,8 +112,8 @@ class Engine:
     def grid123_text():
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     def fixed124_text(self):
-        if self.quick_zero_mode:return 'MOMENTUM · 3 слота · $100 · быстрый Market выход при PnL ≤0 до лестницы · equity STOP $50 · без 6ч бана · без Innovation Zone · BTC guard · лестница +0,10'
-        return 'MOMENTUM · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→long / short→short · blacklist 6ч · без Innovation Zone · BTC guard · лестница +0,10 · BE'
+        if self.quick_zero_mode:return 'SCALP · 3 слота · $100 · быстрый Market выход при PnL ≤0 · equity STOP $50 · импульс ≥0,5%/60с · без Innovation · лестница +0,10'
+        return 'SCALP · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · импульс ≥0,5% / ≤60с · long+short · без fee/spread · без Innovation · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def entry_side(self,signal_side):
         """All new cycles follow the impulse direction."""
@@ -595,6 +595,14 @@ class Engine:
             raise ValueError('Не USDT perpetual в Trading')
         if not allowed_crypto_perpetual(ins):
             self.skip('Innovation / Pre-market / не крипто или не подтверждён symbolType',sig);return
+        # Fee and spread filters intentionally off for SCALP frequency.
+        # Soft band: impulse already > MAX (default 1%) → late entry, skip.
+        try:
+            from strategy import BYBIT_IMPULSE_MAX_PCT
+            if sig.percent is not None and dec(sig.percent)>BYBIT_IMPULSE_MAX_PCT:
+                self.skip('Импульс уже >'+fmt(BYBIT_IMPULSE_MAX_PCT)+'% (хвост)',sig,f'{sig.percent}%');return
+        except Exception:
+            pass
         maker,taker,verified=self.api.fee(sig.symbol)
         if maker<ZERO:maker=ZERO
         qdata=ins['lotSizeFilter'];tick=dec(ins['priceFilter']['tickSize'])
@@ -2693,7 +2701,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+(' · Bybit WS ≥3% за ≤7 мин · повтор ≤3 сек · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.')
+            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+(' · Bybit WS ≥0,5% за ≤60с · повтор ≤3 сек · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.')
             if self.hybrid_revision==123:return '▶️ DEMO/Cross V12.3.1: новые входы разрешены. ×5 · '+self.grid123_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==122:return '▶️ DEMO/Cross V12.2: новые входы разрешены. ×5 · '+self.grid122_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==121:return '▶️ DEMO/Cross V12.1: новые входы разрешены. Cross ×5 · 4 слота · 1–3 кружка · повтор ≤3 сек пропускается · оборот ≥750 тыс. · $100/$200/$400 · 3% от входа + ещё 5% от второго лимита · стоп −50 после третьего уровня · лестница 0,3% · наблюдение WS 100 мс, REST по необходимости.'
@@ -2817,7 +2825,7 @@ class Engine:
                 msg=msg.replace('Фильтр спреда выключен.','WS: поток ≥60%, направление, глубина, откат и спред ≤0,10%.').replace('Market Reduce Only −2,40','Market Reduce Only −1,00')
                 msg+='\n'+(self.impulse_feed.status() if self.impulse_feed else 'WS импульс: недоступен')
             if self.signal_source=='bybit':
-                msg=msg.replace('@'+SOURCE+' · V12.4','Bybit WS · MOMENTUM V12.4').replace('Вход: 1–3 кружка без ограничения процента импульса или отдельных квот.','Вход: скачок ≥3% в любом направлении за ≤7 минут; MOMENTUM по импульсу; Innovation Zone исключена.').replace('WS-фильтр входа выключен, фильтр спреда выключен.','Telegram-канал не используется; фильтр спреда выключен.')
+                msg=msg.replace('@'+SOURCE+' · V12.4','Bybit WS · MOMENTUM V12.4').replace('Вход: 1–3 кружка без ограничения процента импульса или отдельных квот.','Вход: скачок ≥0,5% за ≤60с (long+short); SCALP; Innovation Zone исключена; fee/spread фильтры выкл.').replace('WS-фильтр входа выключен, фильтр спреда выключен.','Telegram-канал не используется; фильтр спреда выключен.')
                 if self.source_status:msg+='\n'+self.source_status()
             msg+='\n'+self.status_lines()
             rc={k:v-baseline.get('retry_counts',{}).get(k,0) for k,v in self.s['retry_counts'].items()}
@@ -2826,7 +2834,7 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+(' · Bybit WS ≥3% за ≤7 мин · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.')
+        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+(' · Bybit WS ≥0,5% за ≤60с · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.')
         if self.hybrid_revision==123:return f'🤖 Impulse DEMO V12.3.1 · CROSS\n{self.status_lines()}\n×5 · '+self.grid123_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==122:return f'🤖 Impulse DEMO V12.2 · CROSS\n{self.status_lines()}\n×5 · '+self.grid122_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==121:return f"🤖 Impulse DEMO V12.1 · CROSS\n{self.status_lines()}\n×5 · 4 общих слота · 1–3 кружка · повтор ≤3 сек пропускается · $100/$200/$400 · оборот ≥750 тыс. · стоп −50 после третьего уровня · лестница 0,3% без потолка · WS наблюдение 100 мс · старые циклы сохранены"

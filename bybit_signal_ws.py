@@ -26,7 +26,7 @@ MAX_FUTURE_MS = 1000
 MAX_SHARD_SILENCE = 20.0
 SHARD_SIZE = 100
 UNIVERSE_REFRESH = 900
-MAX_POINTS_PER_SYMBOL = 6500
+MAX_POINTS_PER_SYMBOL = 1200
 
 @dataclass(frozen=True)
 class Crossing:
@@ -40,8 +40,8 @@ class Crossing:
 class RollingImpulse:
     """O(1) amortized extrema; one event per upward/downward threshold crossing.
 
-    Rearm a direction only once its rolling change falls below 3%.
-    The current tick is compared to earlier prices at most seven minutes old.
+    Rearm a direction only once its rolling change falls below the threshold.
+    The current tick is compared to earlier prices within the impulse window (~60s).
     """
     def __init__(self):
         self.lows = deque()
