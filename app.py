@@ -181,7 +181,7 @@ def supervise(spawn=subprocess.Popen,stop_event=stop,mono=time.monotonic):
 def run():
     c=Config();store=Store(c.directory,c.BYBIT_API_KEY);feed=QuoteFeed();api=Bybit(c.BYBIT_API_KEY,c.BYBIT_API_SECRET,feed, mode=c.bybit_mode)
     incoming=queue.Queue();outgoing=queue.Queue()
-    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=124,auto_retry_all=True,quick_zero_mode=True);engine.trading_mode=c.bybit_mode;observer=FastLadder(feed);clock=SweepClock()
+    tg=TG(c.TELEGRAM_BOT_TOKEN,c.admin,outgoing,incoming);engine=Engine(api,store,outgoing.put,c.max_age,hybrid_revision=124,auto_retry_all=True,quick_zero_mode=False);engine.trading_mode=c.bybit_mode;observer=FastLadder(feed);clock=SweepClock()
     scanner=DirectScanner(seed=store.data.get("last_bybit_message",0))
     engine.signal_source="bybit";engine.source_ready=scanner.valid;engine.source_status=scanner.status
     feed.set_symbols(engine.s['trade']);feed.start();observer.start();scanner.start()

@@ -113,7 +113,7 @@ class Engine:
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     def fixed124_text(self):
         if self.quick_zero_mode:return 'SCALP · 3 слота · $100 · быстрый Market выход при PnL ≤0 · equity STOP $50 · импульс ≥0,5%/60с · без Innovation · лестница +0,10'
-        return 'SCALP · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · импульс ≥0,5% / ≤60с · long+short · без fee/spread · без Innovation · лестница +0,10 · BE'
+        return 'SCALP · 3 слота · $100 · стоп −5 · импульс ≥0,5% / ≤60с · long+short · без fee/spread · без Innovation · лестница +0,10 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
     def entry_side(self,signal_side):
         """All new cycles follow the impulse direction."""
