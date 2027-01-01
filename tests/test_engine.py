@@ -14,7 +14,7 @@ class Fake:
     def orders(self):return list(self.os.values())
     def order(self,s,l):return self.os.get(l,self.hist.get(l))
     def order_by_id(self,s,oid):return next((o for o in list(self.os.values())+list(self.hist.values()) if o.get("symbol")==s and o.get("orderId")==oid),None)
-    def instrument(self,s):return {'symbolType':'','status':'Trading','contractType':'LinearPerpetual','settleCoin':'USDT','priceFilter':{'tickSize':'.001'},'lotSizeFilter':{'qtyStep':'.001','minOrderQty':'.001','minNotionalValue':'5','maxMktOrderQty':'10000','maxOrderQty':'10000'}}
+    def instrument(self,s):return {'status':'Trading','contractType':'LinearPerpetual','settleCoin':'USDT','priceFilter':{'tickSize':'.001'},'lotSizeFilter':{'qtyStep':'.001','minOrderQty':'.001','minNotionalValue':'5','maxMktOrderQty':'10000','maxOrderQty':'10000'}}
     def ticker(self,s):return self.quote
     def leverage(self,s):pass
     def fee(self,s):return D('.0002'),D('.00055'),True

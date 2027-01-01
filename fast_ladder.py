@@ -2,7 +2,7 @@
 import threading,time,logging
 from dataclasses import dataclass
 from decimal import InvalidOperation
-from strategy import hybrid_lock,grid_lock,exit_net,V113_LEVELS,V124_LEVELS,V124_STEP,dec,ZERO
+from strategy import hybrid_lock,grid_lock,V113_LEVELS,V124_LEVELS,V124_STEP,dec,ZERO
 LOG=logging.getLogger('impulse')
 import os
 def _f(name,default):
@@ -30,7 +30,6 @@ class Watch:
     pending:bool=False
     grid_scale:str=""
     v124:bool=False
-    quick_exit:bool=False
 
 class FastLadder:
     def __init__(self,feed,mono=time.monotonic):
@@ -49,10 +48,6 @@ class FastLadder:
             if not quote:continue
             try:
                 if not 0<=int(quote.get('_quote_age_ms',999999))<=MAX_FAST_QUOTE_AGE_MS or not -250<=int(quote.get('_source_age_ms',999999))<=MAX_FAST_QUOTE_AGE_MS:continue
-                if w.quick_exit:
-                    touch=quote['bid1Price' if w.side=='Buy' else 'ask1Price']
-                    if exit_net(w.qty,w.side,w.cash,touch,w.taker)<=ZERO:
-                        hints[w.symbol]=(w.cycle,now,ZERO);continue
                 if w.v124:
                     goal=grid_lock(w.qty,w.side,w.cash,w.taker,w.tick,quote['bid1Price'],quote['ask1Price'],quote['lastPrice'],'1',V124_LEVELS,V124_STEP)
                 elif w.grid_scale:

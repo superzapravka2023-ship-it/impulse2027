@@ -44,7 +44,7 @@ class ChartTests(unittest.TestCase):
             data=render(s)
             self.assertLess(len(data),10*1024*1024)
             with Image.open(BytesIO(data)) as im:
-                self.assertEqual(im.format,'PNG');self.assertEqual(im.size,(1200,1680));im.verify()
+                self.assertEqual(im.format,'PNG');self.assertEqual(im.size,(1200,1040));im.verify()
         self.assertIn('нет сохранённых датированных сделок',caption(summarize([],MINSK,self.now)))
     def test_real_stats_command_returns_original_text_and_chart_no_state_changes(self):
         with tempfile.TemporaryDirectory() as d:

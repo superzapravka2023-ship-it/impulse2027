@@ -1,6 +1,3 @@
-# Актуальная политика: Quick Exit / STOP equity $50
-См. README-BYBIT-SCANNER-RU.md. Ниже историческое описание старой сборки.
-
 # Переход DEMO → LIVE (реальный Bybit)
 
 ## Railway Variables — что поменять

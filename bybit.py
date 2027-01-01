@@ -73,8 +73,7 @@ class Bybit:
         rows=self.call('/v5/account/wallet-balance',{'accountType':'UNIFIED','coin':'USDT'}).get('list',[])
         if not rows:raise RuntimeError('No unified account wallet')
         a=rows[0];coins=a.get('coin',[]);u=next((i for i in coins if i.get('coin')=='USDT'),{})
-        raw=a.get('totalEquity')
-        return {'equity':str(u.get('equity') or a.get('totalEquity') or 0),'account_equity':str(raw) if raw not in (None,'') else '', 'equity_verified':raw not in (None,''),'wallet':str(u.get('walletBalance') or 0),'available':a.get('totalAvailableBalance') or None}
+        return {'equity':str(u.get('equity') or a.get('totalEquity') or 0),'wallet':str(u.get('walletBalance') or 0),'available':a.get('totalAvailableBalance') or None}
     def positions(self):
         return [p for p in self.pages('/v5/position/list',{'category':'linear','settleCoin':'USDT','limit':200}) if dec(p.get('size'))>0]
     def orders(self):
@@ -100,23 +99,6 @@ class Bybit:
         a=self.call('/v5/market/tickers',{'category':'linear','symbol':s}).get('list',[])
         if not a:raise ValueError('Нет котировки')
         return a[0]
-    def orderbook(self,s,limit=50):
-        """Public orderbook (no trading keys required for the path). Fail closed on errors."""
-        import urllib.request, urllib.parse, json
-        lim = max(1, min(int(limit or 50), 200))
-        q = urllib.parse.urlencode({'category':'linear','symbol':s,'limit':str(lim)})
-        # Prefer live public book for real depth; demo book can be sparse.
-        base = LIVE_URL if self.mode == 'LIVE' else self.base_url
-        req = urllib.request.Request(base+'/v5/market/orderbook?'+q, headers={'User-Agent':'ImpulsePublicOB/1.0'})
-        try:
-            with urllib.request.urlopen(req, timeout=3) as f:
-                data = json.load(f)
-        except Exception as e:
-            raise TransportError('orderbook '+type(e).__name__, True) from e
-        if not isinstance(data, dict) or data.get('retCode') not in (0, '0', None):
-            raise ApiError(data.get('retCode') if isinstance(data, dict) else -1, data.get('retMsg','orderbook') if isinstance(data, dict) else 'orderbook')
-        result = data.get('result') or {}
-        return result
     def klines(self,s,interval='1',limit=20):
         # Public market klines; list is newest-first per Bybit V5.
         rows=self.call('/v5/market/kline',{'category':'linear','symbol':s,'interval':str(interval),'limit':str(limit)}).get('list')
@@ -134,9 +116,7 @@ class Bybit:
         if quote is not None:return quote
         return {**self.ticker(s),'_source':'REST'}
     def leverage(self,s):
-        from strategy import LEVERAGE
-        lev=str(int(LEVERAGE))
-        self.call('/v5/position/set-leverage',{'category':'linear','symbol':s,'buyLeverage':lev,'sellLeverage':lev},True,allow=(110043,))
+        self.call('/v5/position/set-leverage',{'category':'linear','symbol':s,'buyLeverage':'5','sellLeverage':'5'},True,allow=(110043,))
     def fee(self,s):
         try:
             r=self.call('/v5/account/fee-rate',{'category':'linear','symbol':s}).get('list',[])

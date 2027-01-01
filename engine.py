@@ -27,7 +27,7 @@ V113_TIMER_SECONDS=120 # new V11.3 cohort
 HYBRID_MAX_SAMPLE_GAP=15 # unobserved gaps break continuity
 MAX_NEGATIVE_SAMPLE_GAP=30
 class Engine:
-    def __init__(self,api,store,notify,max_age=12,new_time_stop=True,negative_timer=True,hybrid=True,hybrid_revision=115,impulse_feed=None,auto_retry_all=False,quick_zero_mode=False):
+    def __init__(self,api,store,notify,max_age=12,new_time_stop=True,negative_timer=True,hybrid=True,hybrid_revision=115,impulse_feed=None,momentum_no_stop=False,one_circle_only=False):
         self.api=api;self.store=store;self.s=store.data;self.notify=notify
         self.max_age=max_age;self.ready=False;self.last_error='';self.live_ok=False
         self.new_time_stop=new_time_stop
@@ -35,14 +35,10 @@ class Engine:
         self.hybrid=hybrid
         if hybrid_revision not in (112,113,114,115,116,117,118,119,120,121,122,123,124):raise ValueError("Unknown hybrid revision")
         self.hybrid_revision=hybrid_revision
+        self.momentum_no_stop=bool(momentum_no_stop)
+        self.one_circle_only=bool(one_circle_only)
         self.last_positive_amend=-1e9
         self.impulse_feed=impulse_feed
-        self.signal_source='telegram';self.source_ready=None;self.source_status=None
-        self.auto_retry_all=bool(auto_retry_all)
-        self.quick_zero_mode=bool(quick_zero_mode)
-        self.equity_last_ok=0.;self.equity_last_check=-1e9
-        if self.quick_zero_mode and self.s.get("equity_stop"):
-            self.s["run_requested"]=False;self.s["enabled"]=False;self.s["recovery"]=None
         if hybrid_revision in (116,117,118,119,120,121,122,123,124) and not (hybrid and new_time_stop and negative_timer):raise ValueError('V11.6/11.7 requires fixed-stop execution mode')
         # A restart cannot prove uninterrupted negative PnL while offline.
         for t in self.s['trade'].values():
@@ -53,17 +49,6 @@ class Engine:
         self.s.setdefault('recovery',None)
         self.s.setdefault('status_outbox',[])
         self.s.setdefault('notice_seq',0)
-        if self.auto_retry_all:
-            # Preserve explicit operator intent across every fault and restart.
-            # A legacy disabled state with no recovery marker is ambiguous and
-            # must never silently start. A known prior recovery is authorized.
-            self.s.setdefault('run_requested',bool(self.s.get('enabled') or self.s.get('recovery')))
-            if self.s['run_requested'] is not True:
-                self.s['enabled']=False;self.s['recovery']=None
-            elif self.s.get('recovery'):
-                self.s['recovery']['auto']=True
-            self.s['btc_guard_ok_at']=0
-            self.s['btc_guard_checked_at']=0
         # A pre-V10.3 disabled state is intentionally NOT auto-enabled.
         self.recovery_good=0;self.recovery_next=0;self.fault_serial=0
         if self.s['recovery']:
@@ -112,16 +97,31 @@ class Engine:
     def grid123_text():
         return str(GRID123_CAPACITY)+' слота · $'+'/'.join(fmt(x) for x in GRID123_SIZES)+' · доборы '+fmt(GRID123_MOVES[0]*100)+'% от входа и ещё '+fmt(GRID123_MOVES[1]*100)+'% от второго лимита · стоп '+fmt(GRID123_LOSS_FLOOR)+' после третьего уровня · лестница 0,3% чистыми'
     def fixed124_text(self):
-        if self.quick_zero_mode:return 'SCALP · 3 слота · $100 · быстрый Market выход при PnL ≤0 · equity STOP $50 · импульс ≥0,5%/60с · без Innovation · лестница +0,10'
-        return 'FADE EARLY · 7 слотов · $100 · ×10 · стоп −5 · ≥0,35%/25с · long→short · orderbook под вход · |24h|<45% · лестница +0,10 · BE'
+        if self.momentum_no_stop:return "MOMENTUM · 3 слота · $100 · без фиксированного стопа · LONG→LONG / SHORT→SHORT · BTC guard · лестница +0,25 без потолка"
+        return 'FADE · 3 слота · $100 · стоп '+fmt(V124_LOSS_FLOOR)+' · long→short / short→long · blacklist 6ч · BTC guard · лестница +0,25 · BE'
     def capacity(self):return V124_CAPACITY if self.hybrid_revision==124 else GRID123_CAPACITY if self.hybrid_revision==123 else GRID122_CAPACITY if self.hybrid_revision==122 else 4 if self.hybrid_revision==121 else MAX_POSITIONS
-    def entry_side(self,signal_side):
-        """FADE: invert impulse — signal Buy → Sell, signal Sell → Buy."""
-        if signal_side=='Buy':
-            return 'Sell'
-        if signal_side=='Sell':
-            return 'Buy'
-        return signal_side
+    def signal_scope(self):
+        return '1 кружок (3–5%)' if self.one_circle_only else '1–3 кружка'
+    def one_circle_allowed(self,sig):
+        return sig.circles==1 and sig.percent.is_finite() and impulse_valid(sig)
+    def fade_side(self,signal_side):
+        """V12.4 FADE: signal LONG→SHORT, SHORT→LONG. Other revisions follow signal."""
+        if self.hybrid_revision!=124 or self.momentum_no_stop:return signal_side
+        return 'Sell' if signal_side=='Buy' else 'Buy'
+    @staticmethod
+    def no_initial_stop(t):
+        return t.get('momentum_no_stop') is True and t.get('fixed_v124') is True
+    @staticmethod
+    def waiting_first_rung(t):
+        return Engine.no_initial_stop(t) and dec(t.get('confirmed_floor'))<=ZERO and not t.get('stop_link') and not t.get('stop_exit_pending') and not t.get('v9_stop_confirmed')
+    def no_stop_snapshot_ok(self,t,orders,q):
+        # No negative stop is intentional, not a missing order. Reconcile ownership,
+        # quantity, entry fill and absence of any active/ambiguous close.
+        return (self.waiting_first_rung(t) and dec(t.get('floor_goal'))<=ZERO
+                and t.get('stop_state')=='ladder_wait' and t.get('risk_ready')
+                and t.get('entry_state')=='filled' and t.get('open_notified')
+                and dec(t.get('last_q'))==q and q>ZERO
+                and not orders and not t.get('timer_exit_pending') and not t.get('unmapped_exec'))
     def mode_label(self):
         return getattr(self,'trading_mode',None) or getattr(self.api,'mode','DEMO')
     def save(self):self.store.save()
@@ -169,19 +169,6 @@ class Engine:
     def fault(self,reason,recoverable=False):
         # Only an already-running bot may arm auto-resume. Explicit manual
         # holds and unknown saved states never acquire permission to restart.
-        if self.auto_retry_all:
-            self.fault_serial+=1;self.recovery_good=0
-            self.s['enabled']=False;self.ready=False;self.last_error=reason
-            self.s['retry_pending'].clear()
-            if self.s.get('run_requested') is True:
-                episode=self.s.get('recovery')
-                if not episode:
-                    self.s['recovery']=dict(reason=reason,initial_reason=reason,auto=True,hard=not recoverable,started=time.time())
-                    self.status_notice('⏸ АВАРИЙНАЯ ПАУЗА · '+self.mode_label()+'\n━━━━━━━━━━━━━━\nПричина: '+reason+'\n🔄 Повторяю сверку и автоматически возобновлю входы только после двух успешных проверок.')
-                else:
-                    episode.update(reason=reason,auto=True,hard=not recoverable)
-            self.save()
-            return
         self.fault_serial+=1;self.recovery_good=0
         running=self.s['enabled'];episode=self.s.get('recovery')
         self.s['enabled']=False;self.ready=False;self.last_error=reason
@@ -197,50 +184,6 @@ class Engine:
         elif episode and episode['auto']:
             episode['reason']=reason
         self.save()
-    def account_equity(self):
-        w=self.api.wallet()
-        raw=w.get('account_equity',w.get('equity'))
-        if w.get('equity_verified',True) is not True or raw in (None,''):raise ValueError('Нет подтверждённого equity счёта')
-        equity=D(str(raw))
-        if not equity.is_finite():raise ValueError('Некорректный equity счёта')
-        return equity
-
-    def equity_guard_check(self,force=False):
-        if not self.quick_zero_mode:return True
-        if self.s.get('equity_stop'):return False
-        now=time.monotonic()
-        if not force and now-self.equity_last_check<2:
-            return 0<=now-self.equity_last_ok<=5
-        self.equity_last_check=now
-        try:equity=self.account_equity()
-        except Exception as e:
-            self.equity_last_ok=-1e9
-            self.fault('Общий стоп: equity не подтверждён; '+type(e).__name__,True)
-            return False
-        self.equity_last_ok=time.monotonic()
-        if equity>ACCOUNT_EQUITY_FLOOR:return True
-        self.s['equity_stop']=dict(equity=fmt(equity),threshold=fmt(ACCOUNT_EQUITY_FLOOR),time=time.time())
-        self.s['run_requested']=False;self.s['enabled']=False;self.s['recovery']=None
-        self.ready=False;self.recovery_good=0;self.last_error='Общий STOP equity $50'
-        self.s['retry_pending'].clear();self.save()
-        self.status_notice(f'🔴 ОБЩИЙ СТОП · {self.mode_label()}\nEquity: {equity:.2f} USDT (порог ≤50).\nВходы заблокированы, закрываю позиции бота по Market Reduce Only. Автовосстановление НЕ снимет блок.')
-        return False
-
-    def unlock_equity_stop(self):
-        if not self.quick_zero_mode or not self.s.get('equity_stop'):return 'Общий стоп не активен.'
-        try:
-            if self.account_equity()<=ACCOUNT_EQUITY_FLOOR:return '⚠️ Equity должен быть выше 50 USDT.'
-            if self.s['trade'] or self.api.positions() or self.api.orders():return '⚠️ Сначала дождитесь полной сверки/закрытия позиций и ордеров.'
-        except Exception:return '⚠️ Нет подтверждения состояния Bybit; блок оставлен.'
-        self.s['equity_stop']=None;self.s['run_requested']=False;self.s['enabled']=False;self.s['recovery']=None;self.last_error='';self.save()
-        return '✅ Общий стоп снят вручную. Торговля остаётся на паузе до «Старт».'
-
-    def ensure_recovery_requested(self):
-        """Watch for any lost entry permission while the operator wants RUN."""
-        if not self.auto_retry_all or self.s.get('run_requested') is not True or self.s.get('equity_stop'):return
-        if not self.s.get('recovery') and (not self.s.get('enabled') or not self.ready or not self.live_ok or not self.btc_recovery_safe()):
-            self.fault(self.last_error or 'Автоконтроль: входы остановлены; повторная сверка',True)
-
     def stop(self,reason,recoverable=False):
         self.fault(reason,recoverable)
         self.warn('stop:'+reason,reason)
@@ -254,9 +197,7 @@ class Engine:
         else:self.warn('recheck:'+reason,reason,120,silent=True)
     def recovery_verified(self):
         """Read-only proof after a fresh manage pass. Never reset a slot/stop."""
-        if not self.live_ok or self.s.get('v9_migration_pending') or self.s.get('equity_stop'):return False
-        if self.quick_zero_mode and not self.equity_guard_check():return False
-        if self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe()):return False
+        if not self.live_ok or self.s.get('v9_migration_pending'):return False
         if self.api.account().get('marginMode')!='REGULAR_MARGIN':
             self.stop('В Bybit DEMO включите Cross Margin (не Portfolio или Isolated)')
             return False
@@ -273,7 +214,7 @@ class Engine:
         for sym,t in self.s['trade'].items():
             pos=positions[sym];q=dec(pos.get('size'))
             if (q<=0 or pos.get('side')!=t['side'] or int(pos.get('positionIdx',0))!=0
-                or pos.get('leverage') not in ('5','5.0',5,'10','10.0',10) or not t.get('open_notified')
+                or pos.get('leverage') not in ('5','5.0',5) or not t.get('open_notified')
                 or not t.get('risk_ready') or t.get('stop_exit_pending') or t.get('timer_exit_pending') or (self.is_v114(t) and t.get('avg_cancel_pending')) or t.get('entry_state')!='filled'):
                 return False
             # Independent fresh execution/funding data, not just cached booleans.
@@ -289,6 +230,9 @@ class Engine:
             orders={o['orderLinkId']:o for o in self.last_orders if o.get('symbol')==sym}
             if t.get('ladder_unbounded') and t.get('tp_links'):return False
             if self.is_v115(t) and (t.get('avg_link') or t.get('timer_only') or t.get('timer_exit_links')):return False
+            if self.waiting_first_rung(t):
+                if not self.no_stop_snapshot_ok(t,orders,q):return False
+                continue
             if t.get('grid_v121'):
                 if not self.grid_snapshot_ok(t,list(orders.values()),bool(t.get('grid_frozen'))):return False
                 if not t.get('grid_hard') and dec(t.get('floor_goal'))<=ZERO:
@@ -323,7 +267,8 @@ class Engine:
                 floor=dec(t.get('confirmed_floor'))
                 if floor<=ZERO:return False
             else:
-                hard_floor=cycle_loss_floor(t)
+                hard_floor=dec(t.get("confirmed_floor")) if self.no_initial_stop(t) else cycle_loss_floor(t)
+                if self.no_initial_stop(t) and hard_floor<=ZERO:return False
                 floor=max(hard_floor,dec(t.get('confirmed_floor')) if t.get('v9_stop_confirmed') else hard_floor)
                 if floor==ZERO:floor=hard_floor
             price=protection_price(q,t['side'],cash,dec(t.get('taker','.00055')),dec(t['tick']),floor)
@@ -346,13 +291,10 @@ class Engine:
         return self.refresh() and first==snapshot() and self.live_ok
     def try_recovery(self):
         rec=self.s.get('recovery')
-        if not rec or not rec['auto'] or not self.live_ok or self.s.get('equity_stop'):return
-        if self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe()):
-            self.recovery_good=0;return
+        if not rec or not rec['auto'] or not self.live_ok:return
         now=time.monotonic()
-        if now<getattr(self.api,'blocked_until',0):return
         if now<self.recovery_next:return
-        self.recovery_next=now+(30 if self.auto_retry_all and rec.get('hard') else RECOVERY_INTERVAL)
+        self.recovery_next=now+RECOVERY_INTERVAL
         try:
             serial=self.fault_serial
             self.sync_funding(force=True)
@@ -369,16 +311,12 @@ class Engine:
         if not self.s.get('recovery') or not self.s['recovery']['auto']:return
         self.resume('Автоматическое восстановление')
     def resume(self,how):
-        if self.s.get('equity_stop'):return False
-        if self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe() or not self.live_ok):
-            self.recovery_good=0;return False
         old=self.s.get('recovery')
         self.s['recovery']=None;self.s['enabled']=True;self.ready=True;self.last_error=''
         self.recovery_good=0;self.s['retry_pending'].clear()
         if old:
             self.status_notice('▶️ ТОРГОВЛЯ ВОЗОБНОВЛЕНА · '+self.mode_label()+'\n━━━━━━━━━━━━━━\n✅ Входы разрешены. '+how+'.\nПозиции, ордера и защита сверены.\nПричина паузы: '+old.get('initial_reason',old['reason']))
         else:self.save()
-        return True
     def boot(self):
         a=self.api.account()
         if a.get('marginMode')!='REGULAR_MARGIN':
@@ -415,7 +353,7 @@ class Engine:
         return sum(t.get('circles',1)==2 for t in self.s['trade'].values())
     def set_live(self,value):
         was=self.live_ok;self.live_ok=value
-        if was and not value:self.fault('Потеря связи со сканером Bybit' if self.signal_source=='bybit' else 'Потеря связи с каналом Telegram',True)
+        if was and not value:self.fault('Потеря связи с каналом Telegram',True)
         if not value and self.s['retry_pending']:
             self.s['retry_pending'].clear();self.save()
     @staticmethod
@@ -433,7 +371,7 @@ class Engine:
         now=time.time();retry=bool(t.get('is_retry'))
         if retry:self.s['retry_counts']['zero_fill']+=1
         elif t.get('strategy_version',7)>=10 and self.s['enabled'] and self.live_ok and 0<=now-t.get('signal_epoch',0)<=RETRY_WINDOW_SECONDS:
-            self.s['retry_pending'][sym]=dict(side=t['side'],epoch=t['signal_epoch'],message_id=t['signal_id'],entry=link,source=t.get('signal_source','telegram'))
+            self.s['retry_pending'][sym]=dict(side=t['side'],epoch=t['signal_epoch'],message_id=t['signal_id'],entry=link)
             self.s['retry_counts']['available']+=1
         self.s['trade'].pop(sym,None)
         self.s['entry_unfilled']=self.s.get('entry_unfilled',0)+1
@@ -441,28 +379,18 @@ class Engine:
         self.push(f"ℹ️ {sym}: вход не исполнен. status={order.get('orderStatus')} cancelType={str(order.get('cancelType') or '-')[:100]} rejectReason={str(order.get('rejectReason') or '-')[:100]} executed=0; retry={'да' if retry else 'нет'} (msg {t['signal_id']})")
         return True
     def handle_message(self,message_id,epoch,text,warm=False):
-        # Never advance the Telegram cursor for locally generated Bybit signals.
-        if self.signal_source!='telegram':return
+        # Telegram message IDs in the configured channel are monotonically increasing.
         if message_id<=self.s['last_message']:return
         self.s['last_message']=message_id
-        self._handle_signals(parse(text,epoch,message_id),warm)
-    def handle_bybit_signal(self,sig):
-        if self.signal_source!='bybit' or sig.source!='bybit':return
-        if not self.source_ready or not self.source_ready(sig):return
-        if sig.message_id<=self.s.get('last_bybit_message',0):return
-        if (not sig.percent.is_finite() or sig.percent<BYBIT_IMPULSE_THRESHOLD_PCT or
-            not 0<=sig.window_seconds<=BYBIT_IMPULSE_WINDOW_SECONDS or sig.side not in ('Buy','Sell')):return
-        self.s['last_bybit_message']=sig.message_id
-        self._handle_signals((sig,),False)
-    def _handle_signals(self,signals,warm=False):
-        for sig in signals:
-            epoch=sig.epoch
+        for sig in parse(text,epoch,message_id):
             self.s['signals']+=0 if warm else 1
             prev=self.s['cooldown'].get(sig.symbol)
             # Every alert (including red/green repeated dots and rejected trades) updates cooldown.
             self.s['cooldown'][sig.symbol]=max(epoch,prev or 0)
             self.save() # reserve message before any side effect
             if warm:continue
+            if self.one_circle_only and not self.one_circle_allowed(sig):
+                self.skip("Только 1 кружок и импульс 3–5%",sig);continue
             if self.hybrid_revision in (117,118,119,120,121,122,123,124):
                 if sig.circles not in V117_CIRCLES:
                     self.skip('Не 1–3 кружка',sig);continue
@@ -485,9 +413,9 @@ class Engine:
             retry=None
             if pending:
                 elapsed=sig.epoch-pending['epoch']
-                if pending.get('source','telegram')!=sig.source or elapsed>RETRY_WINDOW_SECONDS or time.time()-pending['epoch']>RETRY_WINDOW_SECONDS+2:
+                if elapsed>RETRY_WINDOW_SECONDS or time.time()-pending['epoch']>RETRY_WINDOW_SECONDS+2:
                     self.s['retry_pending'].pop(sig.symbol,None);self.save()
-                elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and self.entry_side(sig.side)==pending['side']:
+                elif fresh and 0<=elapsed<=RETRY_WINDOW_SECONDS and sig.message_id>pending['message_id'] and self.fade_side(sig.side)==pending['side']:
                     retry=pending
                     # Consume before any check or external operation. No third try.
                     self.s['retry_pending'].pop(sig.symbol,None);self.save()
@@ -531,12 +459,12 @@ class Engine:
         if not ok:self.skip('Фильтр импульса: '+reason,sig)
         return bool(ok),metrics
     def enter(self,sig,retry=None):
-        if self.s.get('equity_stop'):
-            self.skip('Общий STOP equity $50',sig);return
+        if self.one_circle_only and not self.one_circle_allowed(sig):
+            self.skip("Только 1 кружок и импульс 3–5%",sig);return
         if self.hybrid_revision in (121,122,123,124) and time.time()<self.s.get("entry_quarantine",{}).get(sig.symbol,0):
             self.skip("Временная сверка тикера после неопределённого входа",sig);return
-        # V12.4 MOMENTUM: trade in signal direction.
-        trade_side=self.entry_side(sig.side)
+        # V12.4 FADE: trade opposite to signal direction.
+        trade_side=self.fade_side(sig.side)
         blocked,why=self.is_blacklisted(sig.symbol)
         if blocked:
             self.skip('Blacklist',sig,why);return
@@ -570,12 +498,17 @@ class Engine:
                 if not previous.get('risk_ready') or dec(previous.get('last_q'))!=dec(position.get('size')) or not self.grid_snapshot_ok(previous,self.last_orders,False):
                     self.skip('Ожидание сверки сетки',sig);return
                 continue
+            if self.waiting_first_rung(previous):
+                if position.get('side')!=previous.get('side') or not self.no_stop_snapshot_ok(previous,[o for o in self.last_orders if o.get('symbol')==position['symbol']],dec(position.get('size'))):
+                    self.skip('Ожидание сверки позиции до первой ступени',sig);return
+                continue
             if not (self.is_hybrid(previous) or self.is_v115(previous)):continue
             link=previous.get('stop_link')
             stop=next((o for o in self.last_orders if o.get('symbol')==position['symbol'] and o.get('orderLinkId')==link),None)
             try:
                 q=dec(position.get('size'));actual_side=position.get('side')
-                hard=cycle_loss_floor(previous)
+                hard=dec(previous.get("confirmed_floor")) if self.no_initial_stop(previous) else cycle_loss_floor(previous)
+                if self.no_initial_stop(previous) and hard<=ZERO:raise ValueError("Первая ступень не подтверждена")
                 floor=max(hard,dec(previous.get('confirmed_floor')) if previous.get('v9_stop_confirmed') else hard)
                 price=protection_price(q,actual_side,dec(previous.get('cash')),dec(previous.get('taker','.00055')),dec(previous['tick']),floor)
                 trigger=dec(stop.get('triggerPrice')) if stop else ZERO
@@ -587,8 +520,8 @@ class Engine:
                     and str(stop.get('reduceOnly')).lower()=='true' and str(stop.get('closeOnTrigger')).lower()=='true'
                     and dec(stop.get('leavesQty') or stop.get('qty'))==dec(position.get('size'))):
                 self.skip('Ожидание подтверждения биржевой защиты/закрытия',sig);return
-        if not self.s['enabled'] or not self.live_ok or (self.auto_retry_all and (self.s.get('run_requested') is not True or not self.btc_recovery_safe())):
-            self.skip('Пауза/нет связи/BTC Guard',sig);return
+        if not self.s['enabled'] or not self.live_ok:
+            self.skip('Пауза/нет связи',sig);return
         if retry is not None:
             if (not self.confirmed_zero(self.api.order(sig.symbol,retry['entry']),sig.symbol,retry['entry'])
                 or any(x.get('symbol')==sig.symbol for x in self.last_positions)
@@ -597,29 +530,8 @@ class Engine:
         ins=self.api.instrument(sig.symbol)
         if not ins or ins.get('status')!='Trading' or ins.get('contractType')!='LinearPerpetual' or ins.get('settleCoin')!='USDT':
             raise ValueError('Не USDT perpetual в Trading')
-        if not allowed_crypto_perpetual(ins):
-            self.skip('Innovation / Pre-market / не крипто или не подтверждён symbolType',sig);return
-        # Fee and spread filters intentionally off for SCALP frequency.
-        # Soft band: impulse already > MAX (default 1%) → late entry, skip.
-        try:
-            from strategy import BYBIT_IMPULSE_MAX_PCT
-            if sig.percent is not None and dec(sig.percent)>BYBIT_IMPULSE_MAX_PCT:
-                self.skip('Импульс уже >'+fmt(BYBIT_IMPULSE_MAX_PCT)+'% (хвост)',sig,f'{sig.percent}%');return
-        except Exception:
-            pass
-        # REST orderbook gate: near-mid depth must lean with the impulse (~50–200ms).
-        try:
-            from strategy import ORDERBOOK_LIMIT, orderbook_supports
-            book=self.api.orderbook(sig.symbol, ORDERBOOK_LIMIT)
-            bids=book.get('b') or book.get('bids') or []
-            asks=book.get('a') or book.get('asks') or []
-            # Book must support the *entry* side (already faded), not the signal.
-            ok_book, detail, bid_sz, ask_sz = orderbook_supports(trade_side, bids, asks)
-            if not ok_book:
-                self.skip('Стакан против входа (fade)', sig, f'{detail} bid={bid_sz} ask={ask_sz}');return
-        except Exception as e:
-            # Fail-open on transport: do not block all entries if public OB is down.
-            LOG.warning('ORDERBOOK skip-check failed %s: %s', sig.symbol, type(e).__name__)
+        if ins.get('isPreListing') or str(ins.get('innovation','0'))=='1':
+            raise ValueError('Pre-market / Innovation исключены')
         maker,taker,verified=self.api.fee(sig.symbol)
         if maker<ZERO:maker=ZERO
         qdata=ins['lotSizeFilter'];tick=dec(ins['priceFilter']['tickSize'])
@@ -637,27 +549,6 @@ class Engine:
             self.skip('Нет корректного оборота 24ч',sig);return
         if turnover<MIN_TURNOVER_24H:
             self.skip('Оборот 24ч <750 тыс. USDT',sig,f'{str(turnover)[:60]} USDT');return
-        # Daily pump/dump: |price24hPcnt| ≥ MAX → skip (Bybit: 0.45 = 45%).
-        try:
-            from strategy import MAX_24H_MOVE_PCT
-            raw_pc=quote.get('price24hPcnt')
-            if raw_pc not in ('',None):
-                frac=abs(dec(raw_pc))
-                # Accept both fraction (0.45) and already-percent (45).
-                pc=frac*D('100') if frac<=D('2') else frac
-                if pc>=MAX_24H_MOVE_PCT:
-                    self.skip('Суточный разгон, не скальп',sig,f'{pc:.2f}% за 24ч');return
-        except (InvalidOperation, ValueError, TypeError, ArithmeticError):
-            pass
-        # Mild 1m micro-trend: same direction as signal over ~3 minutes (flat allowed).
-        try:
-            from strategy import TREND_ALIGN_MINUTES, micro_trend_aligned
-            rows=self.api.klines(sig.symbol,'1',max(TREND_ALIGN_MINUTES+2,6))
-            ok_tr, detail=micro_trend_aligned(sig.side, rows, TREND_ALIGN_MINUTES)
-            if not ok_tr:
-                self.skip('Минутный тренд против сигнала',sig,detail);return
-        except Exception as e:
-            LOG.warning('TREND_ALIGN check failed %s: %s',sig.symbol,type(e).__name__)
         bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
         if bid<=0 or ask<=0 or ask<bid:raise ValueError('Нет корректного стакана')
         p=ask if trade_side=='Buy' else bid
@@ -673,23 +564,13 @@ class Engine:
             q2=qty_for(sizes[1],p2,step,qdata["minOrderQty"],qdata.get("minNotionalValue","0"),qdata.get("maxOrderQty","0"));q3=qty_for(sizes[2],p3,step,qdata["minOrderQty"],qdata.get("minNotionalValue","0"),qdata.get("maxOrderQty","0"))
             if maxmarket<=ZERO or qty+q2+q3>maxmarket:raise ValueError("Суммарный объём сетки превышает Market limit")
         self.api.leverage(sig.symbol)
-        if sig.source=='bybit' and (not self.source_ready or not self.source_ready(sig)):
-            self.skip('Потеря связи со сканером Bybit',sig);return
         if time.time()-sig.epoch>self.max_age:
             raise ValueError('Сигнал устарел при подготовке')
         ok,quality=self.check_impulse_entry(sig,bid,ask,'after_prepare')
         if not ok:return
-        if self.auto_retry_all and (not self.s.get('run_requested') or not self.s.get('enabled') or not self.btc_recovery_safe()):
-            self.skip('Автовосстановление/BTC Guard: вход заблокирован перед заявкой',sig);return
-        if self.quick_zero_mode and not self.equity_guard_check(force=True):
-            self.skip('Equity STOP / счёт не подтверждён',sig);return
-        if self.quick_zero_mode and (self.s.get('equity_stop') or not self.s.get('enabled') or (sig.source=='bybit' and not self.source_ready(sig))):
-            self.skip('Вход остановлен после equity проверки',sig);return
-        if time.time()-sig.epoch>self.max_age:
-            self.skip('Сигнал устарел после проверки equity',sig);return
         # Persist reservation prior to sending, with deterministic exchange id.
         base=link_id(sig);link=base+'e'
-        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=True,direct_momentum_v124=False,circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
+        t=dict(symbol=sig.symbol,side=trade_side,signal_side=sig.side,fade_v124=(self.hybrid_revision==124 and not self.momentum_no_stop),circles=sig.circles,base=base,entry=link,links=[link],entered_ms=int(time.time()*1000)-1000,
              entry_sent_ms=int(time.time()*1000),entry_state='intent',qty_step=str(step),tick=str(tick),
              minqty=str(qdata['minOrderQty']),minnotional=str(qdata.get('minNotionalValue','0')),
              maxlimit=str(qdata.get('maxOrderQty','0')),maxmarket=str(qdata.get('maxMktOrderQty','0')),maker=str(maker),fee_verified=verified,
@@ -697,7 +578,6 @@ class Engine:
              tp_links=[],tp_seq=0,tp_state='none',open_notified=False,settle_since=0,initial=None,signal_id=sig.message_id,
              target=None,manual_warning=False,strategy_version=10,risk_version=10,ladder_unbounded=NEW_UNCAPPED,loss_floor=fmt(NEW_LOSS_FLOOR),risk_ready=False,signal_epoch=sig.epoch,is_retry=retry is not None,taker=str(max(taker,D('.00055'))),
              stop_links=[],stop_seq=0,stop_link=None,floor_goal='0',confirmed_floor='0',stop_state='none')
-        if sig.source=='bybit':t.update(signal_source='bybit',signal_percent=str(sig.percent),signal_window_seconds=sig.window_seconds,signal_start_price=sig.start_price,signal_end_price=sig.end_price)
         if new_hybrid and self.hybrid_revision in (115,116,117,118,119,120,121,122,123,124):
             # Cohort marker; deliberately no software time exit or averaging.
             t.update(fixed_v115=True,timer_only=False,loss_floor=fmt(V115_LOSS_FLOOR),
@@ -710,8 +590,8 @@ class Engine:
             if self.hybrid_revision==121:t.update(grid_v121=True,grid_orders={},grid_hard=False,grid_frozen=False,loss_floor=fmt(GRID_LOSS_FLOOR))
             if self.hybrid_revision==122:t.update(grid_v121=True,grid_v122=True,grid_orders={},grid_hard=False,grid_frozen=False,loss_floor=fmt(GRID122_LOSS_FLOOR))
             if self.hybrid_revision==124:
-                t.update(fixed_v124=True,loss_floor=fmt(ZERO if self.quick_zero_mode else V124_LOSS_FLOOR))
-                if self.quick_zero_mode:t['quick_zero_v124']=True
+                t.update(fixed_v124=True,loss_floor=fmt(V124_LOSS_FLOOR))
+                if self.momentum_no_stop:t.update(momentum_no_stop=True,loss_floor=None)
             if self.hybrid_revision==123:t.update(grid_v121=True,grid_v123=True,grid_fix_v1231=True,grid_orders={},grid_hard=False,grid_frozen=False,loss_floor=fmt(GRID123_LOSS_FLOOR))
         elif self.new_time_stop:
             t['timer_only']=True;t['timer_exit_links']=[];t['timer_seconds']=TIME_STOP_SECONDS
@@ -736,12 +616,6 @@ class Engine:
                 if ok:self.skip('Сигнал устарел перед отправкой',sig)
                 self.save();return
             t['impulse_quality']=metrics
-        if sig.source=='bybit' and (not self.source_ready or not self.source_ready(sig) or time.time()-sig.epoch>self.max_age):
-            # Reservation exists, but no exchange order has been submitted.
-            self.s['trade'].pop(sig.symbol,None)
-            if retry is not None:self.s['retry_counts']['attempts']-=1
-            self.skip('Сигнал Bybit устарел / WS отключён перед отправкой',sig)
-            self.save();return
         try:
             start_req=time.monotonic()
             LOG.info('ENTRY_REQUEST %s signal_age_ms=%s',sig.symbol,int(1000*(time.time()-sig.epoch)))
@@ -1108,6 +982,7 @@ class Engine:
         return HYBRID_TIMER_SECONDS if Engine.is_hybrid(t) else NEGATIVE_STOP_SECONDS
     @staticmethod
     def display_version(t):
+        if Engine.no_initial_stop(t):return '12.4-MOM'
         if t.get('fixed_v124') is True:return '12.4'
         if t.get('grid_fix_v1231') is True:return '12.3.1'
         if t.get('grid_v123') is True:return '12.3'
@@ -1151,7 +1026,7 @@ class Engine:
         return last is not None and 0<=time.monotonic()-last<=(HYBRID_MAX_SAMPLE_GAP if self.is_hybrid(t) else MAX_NEGATIVE_SAMPLE_GAP)
     def stall_observe(self,t,q,cash,quote):
         # Primary V12.4 exit: no impulse → market close (not the catastrophe -5 stop).
-        if t.get('direct_momentum_v124') or not STALL_ENABLED or t.get('stall_due') or t.get('timer_exit_links'):return
+        if not STALL_ENABLED or t.get('stall_due') or t.get('timer_exit_links'):return
         conf=dec(t.get('confirmed_floor'))
         if conf>ZERO:return  # impulse active, ladder owns it
         try:
@@ -1447,10 +1322,9 @@ class Engine:
         if not self.ready or self.s.get('recovery') or self.timer_boot_pending or self.s.get('v9_migration_pending') or time.monotonic()<getattr(self.api,'blocked_until',0):return ()
         out=[]
         for sym,t in self.s['trade'].items():
-            quick=bool(t.get('quick_zero_v124') and not t.get('v9_stop_confirmed'))
-            if not self.is_v115(t) or not t.get('risk_ready') or not t.get('open_notified') or (not quick and not t.get('grid_v121') and (not t.get('v9_stop_confirmed') or t.get('stop_state')!='live')) or t.get('stop_exit_pending') or t.get('timer_exit_pending') or t.get('cash') is None:continue
+            if not self.is_v115(t) or not t.get('risk_ready') or not t.get('open_notified') or (not t.get('grid_v121') and not self.waiting_first_rung(t) and (not t.get('v9_stop_confirmed') or t.get('stop_state')!='live')) or t.get('stop_exit_pending') or t.get('timer_exit_pending') or t.get('cash') is None:continue
             if dec(t.get('last_q'))<=ZERO:continue
-            out.append(Watch(sym,t['base'],t['side'],t['last_q'],t['cash'],t.get('taker','.00055'),t['tick'],t.get('floor_goal','0'),t.get('confirmed_floor','0'),bool(t.get('v118_amend_pending') and time.time()-t['v118_amend_pending'].get('sent_at',0)<12),'1' if t.get('fixed_v124') else t.get('grid_scale','') if t.get('grid_v121') else '',bool(t.get('fixed_v124')),quick))
+            out.append(Watch(sym,t['base'],t['side'],t['last_q'],t['cash'],t.get('taker','.00055'),t['tick'],t.get('floor_goal','0'),t.get('confirmed_floor','0'),bool(t.get('v118_amend_pending') and time.time()-t['v118_amend_pending'].get('sent_at',0)<12),'1' if t.get('fixed_v124') else t.get('grid_scale','') if t.get('grid_v121') else '',bool(t.get('fixed_v124'))))
         return tuple(out)
     def fast_priority(self,feed):
         # Read-only wake hints, never submit anything here. The owner thread
@@ -1494,7 +1368,7 @@ class Engine:
         # Fresh DEMO fills can reject ReduceOnly for ~1s; wait before first stop.
         if not t.get('stop_link') and not t.get('v9_stop_confirmed') and not t.get('stop_exit_pending'):
             confirmed_at=t.get('entry_confirmed_at')
-            if confirmed_at and time.time()-confirmed_at<1.0 and not t.get('quick_zero_v124'):
+            if confirmed_at and time.time()-confirmed_at<1.0:
                 return True
             rejects=t.get('explicit_reduce_rejects') or {}
             if rejects:
@@ -1505,7 +1379,11 @@ class Engine:
         # Positive goal is separate from initial loss protection so the
         # original averaging logic remains enabled until a profit lock.
         goal=dec(t.get('floor_goal'))
-        if t.get('fixed_v124') and not t.get('v9_stop_confirmed') and not t.get('quick_zero_v124'):
+        if self.waiting_first_rung(t):
+            # Before the first order exists, use a fresh executable rung, never a stale peak.
+            goal=self.activation_goal(t,q,cash,quote)
+            if goal<=ZERO:t['floor_goal']='0'
+        elif t.get('fixed_v124') and not self.no_initial_stop(t) and not t.get('v9_stop_confirmed'):
             goal=ZERO
         elif t.get('strategy_version',7)>=8:
             goal=max(goal,self.activation_goal(t,q,cash,quote))
@@ -1519,8 +1397,10 @@ class Engine:
             LOG.info('LADDER_OBSERVED %s floor=%s quote=%s quote_age_ms=%s source_age_ms=%s',sym,fmt(goal),quote.get('_source','REST'),quote.get('_quote_age_ms','n/a'),quote.get('_source_age_ms','n/a'))
             if self.is_negative_timer(t) and not self.is_hybrid(t):self.clear_negative_clock(t)
             self.save()
-        if t.get('quick_zero_v124') and not t.get('v9_stop_confirmed') and goal<=ZERO and not t.get('stop_link') and not t.get('stop_exit_pending'):
-            t['risk_ready']=True;t['stop_state']='quick_watch';self.save();return False
+        if self.waiting_first_rung(t) and goal<=ZERO:
+            if orders:
+                self.trade_stop(t,f'{sym}: неожиданный ордер до первой ступени.',False);return True
+            t['risk_ready']=True;t['stop_state']='ladder_wait';self.save();return False
         if t.get('timer_only') and not self.is_hybrid(t) and goal<=ZERO:
             if t.get('stop_link') or t.get('stop_links') or t.get('stop_exit_pending'):
                 self.trade_stop(t,f'{sym}: неожиданный защитный ордер до первой ступени Time Stop.',False);return True
@@ -1532,8 +1412,8 @@ class Engine:
             t['risk_ready']=True;t['stop_state']='timer';self.save();return False
         if t.get('grid_v121') and not t.get('grid_hard') and goal<=ZERO:
             t['risk_ready']=True;t['stop_state']='grid_wait';self.save();return False
-        hard_floor=(dec(t.get('confirmed_floor')) if dec(t.get('confirmed_floor'))>ZERO else goal) if t.get('timer_only') and not self.is_hybrid(t) else cycle_loss_floor(t)
-        # V12.4: after first ladder rung (+0.10) is confirmed, never risk full loss floor again —
+        hard_floor=(dec(t.get('confirmed_floor')) if dec(t.get('confirmed_floor'))>ZERO else goal) if self.no_initial_stop(t) or (t.get('timer_only') and not self.is_hybrid(t)) else cycle_loss_floor(t)
+        # V12.4: after first ladder rung (+0.25) is confirmed, never risk full loss floor again —
         # hard floor rises at least to break-even (0 net after modeled fees/slip in protection_price).
         if t.get('fixed_v124'):
             conf=dec(t.get('confirmed_floor'))
@@ -1711,6 +1591,10 @@ class Engine:
         # After a requested activation, if price reversed before placement,
         # a reduce-only market exit honors protection intent as closely as possible.
         market=bool(t.get('stop_exit_pending')) or not safe
+        if market and self.waiting_first_rung(t):
+            # Quote moved before first positive protection was accepted: do not
+            # invent a loss stop or market-close an unprotected cycle.
+            t['floor_goal']='0';t['risk_ready']=True;t['stop_state']='ladder_wait';self.save();return False
         if market and goal>ZERO and self.grid_first_unconfirmed(t):
             t['floor_goal']='0';t['grid_positive_pending']=True;t['grid_frozen']=True;self.save()
             LOG.info('GRID_FIRST_STEP_NOT_PLACEABLE %s; no market exit',sym);return True
@@ -1993,89 +1877,12 @@ class Engine:
             return False
         return True
 
-    def forced_market_exit(self,t,q,reason):
-        """Persist one exact reduce-only exit, reconcile before any retry.
-        A known exchange conditional stays live until flat; it cannot reverse
-        exposure. Foreign orders or unknown intent are never adopted.
-        """
-        sym=t['symbol'];side=t['side'];opp='Sell' if side=='Buy' else 'Buy'
-        t['forced_exit_reason']=reason;t['stop_exit_pending']=True;t['risk_ready']=False;self.save()
-        def snapshot():
-            pp=self.api.positions();oo=[o for o in self.api.orders() if o.get('symbol')==sym]
-            for o in oo:
-                if not o.get('orderLinkId') and o.get('orderId'):
-                    lid=t.get('order_ids',{}).get(o['orderId'])
-                    if lid in t['links']:o['orderLinkId']=lid
-            if any(not self.owned_order(o) for o in oo):
-                self.trade_stop(t,f'{sym}: сторонний ордер при принудительном выходе; не трогаю чужие заявки.',False);return None
-            pos=next((p for p in pp if p.get('symbol')==sym and p.get('side')==side and int(p.get('positionIdx',0))==0),None)
-            if not pos or dec(pos.get('size'))!=q:return None
-            return {o['orderLinkId']:o for o in oo}
-        opens=snapshot()
-        if opens is None:return
-        active=t.get('stop_link');market=t.get('forced_exit_link')
-        # No increasing order may still execute. Cancel only owned exact IDs.
-        for lid in (t['entry'],t.get('avg_link'),*t.get('grid_orders',{}),*t.get('tp_links',[])):
-            if not lid:continue
-            if lid in opens:
-                if time.time()-t.get('forced_cancel_at',0)>=2:
-                    t['forced_cancel_at']=time.time();self.save();self.cancel(t,lid)
-                return
-            row=self.timer_order(t,lid)
-            if not row or row.get('orderStatus') not in TERMINAL:return
-        if active:
-            row=opens.get(active) or self.timer_order(t,active)
-            if not row:
-                if time.time()-t.get('stop_intent_at',0)<60 or not self.absent_intent_proof(t,active,'forced_stop_absence_proof'):return
-                # Never retire an acknowledged stop solely because it is absent.
-                t['stop_link']=None;t['stop_state']='terminal';self.save();active=None
-            elif row.get('orderStatus') not in TERMINAL:
-                if row.get('orderStatus')!='Untriggered' or row.get('side')!=opp or str(row.get('reduceOnly')).lower()!='true' or str(row.get('closeOnTrigger')).lower()!='true':return
-        if market:
-            row=opens.get(market) or self.timer_order(t,market)
-            if row:
-                if row.get('orderStatus') not in TERMINAL:return
-            else:
-                reject=t.get('explicit_reduce_rejects',{}).get(market)
-                if not (reject and reject.get('code')==110017 and time.time()-reject['time']>=2):
-                    # An unacknowledged order can only be retired by existing
-                    # exact-ID cancellation and spaced absence proof, never by timeout alone.
-                    if time.time()-t.get('forced_market_at',0)<60 or not self.absent_intent_proof(t,market,'forced_absence_proof'):return
-                    self.sync_exec(t,force=True)
-                    if t.get('unmapped_exec') or ledger(self.flat_executions(t),t['funding'].values())[0]!=(q if side=='Buy' else -q):return
-            t['forced_exit_link']=None;t.pop('forced_absence_proof',None);self.save()
-        if set(opens)-{active,market}:return
-        if ledger(self.flat_executions(t),t['funding'].values())[0]!=(q if side=='Buy' else -q):return
-        confirm=snapshot()
-        if confirm is None or set(confirm)-{active}:return
-        if active in confirm:
-            r=confirm[active]
-            if r.get('orderStatus')!='Untriggered' or r.get('side')!=opp or str(r.get('reduceOnly')).lower()!='true' or str(r.get('closeOnTrigger')).lower()!='true':return
-        elif active:
-            r=self.timer_order(t,active)
-            if not r or r.get('orderStatus') not in TERMINAL:return
-        attempts=int(t.get('forced_market_attempts',0))
-        if time.time()-t.get('forced_market_at',0)<(10 if attempts>=3 else 2):return
-        t['stop_seq']=t.get('stop_seq',0)+1;link=t['base']+'s'+str(t['stop_seq'])
-        t.setdefault('stop_links',[]).append(link);t['links'].append(link)
-        t['forced_exit_link']=link;t['forced_market_at']=time.time();t['forced_market_attempts']=attempts+1;self.save()
-        try:
-            LOG.info('FORCED_MARKET_EXIT %s reason=%s qty=%s attempt=%s',sym,reason,fmt(q),attempts+1)
-            res=self.api.market_exit(sym,opp,fmt(q),link)
-            if res.get('orderId'):t.setdefault('order_ids',{})[res['orderId']]=link
-            self.save()
-        except ApiError as e:
-            if e.code==110017:
-                t.setdefault('explicit_reduce_rejects',{})[link]=dict(code=e.code,time=time.time());self.save()
-            self.trade_stop(t,f'{sym}: рыночный выход ожидает подтверждения ({e.code})',True)
-        except Exception as e:self.trade_stop(t,f'{sym}: ответ рыночного выхода неопределён; сверка ID',True)
-
     def manage(self,t,pos,orders):
         sym=t['symbol'];q=dec(pos.get('size')) if pos else ZERO
         if q>0 or orders:
             if t.pop('flat_reduce_proof',None):self.save()
         if q==0:
-            exits=[o for o in orders if self.s.get('equity_stop') or o.get('orderLinkId')!=t['entry']]
+            exits=[o for o in orders if o.get('orderLinkId')!=t['entry']]
             if exits:
                 for o in exits:self.cancel(t,o['orderLinkId'])
                 t['settle_since']=0;t.pop('unresolved_flat_since',None);self.save();return
@@ -2121,10 +1928,7 @@ class Engine:
                 if o.get('orderLinkId')==t['avg_link']:
                     self.cancel(t,t['avg_link']);t['avg_state']='paused';self.save()
         if q==0:
-            if entry_live:
-                if self.s.get('equity_stop') and time.time()-t.get('forced_cancel_at',0)>=2:
-                    t['forced_cancel_at']=time.time();self.save();self.cancel(t,t['entry'])
-                return
+            if entry_live:return
             if t.get('grid_v121') and not self.grid_settle(t,orders,ex,cancel=True):return
             if not entry_fills:
                 order=self.api.order(sym,t['entry'])
@@ -2202,12 +2006,10 @@ class Engine:
             result=dict(symbol=sym,side=t['side'],pnl=fmt(cash),fees=fmt(fees),funding=fmt(funding),
                         averaged=bool(avg_fills),closed_at=closed_at,duration=max(0,closed_at-entered_at),signal_id=t['signal_id'],circles=t.get('circles',1),
                         strategy_version=t.get('strategy_version',7),risk_version=t.get('risk_version',9),floor_goal=t.get('floor_goal','0'),
-                        loss_floor=None if t.get('quick_zero_v124') or (t.get('timer_only') and not self.is_hybrid(t)) else fmt(cycle_loss_floor(t)),timer_only=bool(t.get('timer_only')),timer_mode=t.get('timer_mode'),hybrid_v112=self.is_hybrid(t),hybrid_v113=self.is_v113(t),hybrid_v114=self.is_v114(t),fixed_v115=self.is_v115(t),fixed_v116=t.get('fixed_v116') is True,fixed_v117=t.get('fixed_v117') is True,fixed_v118=t.get('fixed_v118') is True,fixed_v119=t.get('fixed_v119') is True,fixed_v120=t.get('fixed_v120') is True,fixed_v124=t.get('fixed_v124') is True,grid_v121=t.get('grid_v121') is True,grid_v122=t.get('grid_v122') is True,grid_v123=t.get('grid_v123') is True,grid_fix_v1231=t.get('grid_fix_v1231') is True,grid_hard=t.get('grid_hard',False),impulse_quality=t.get('impulse_quality'),timer_seconds=self.negative_seconds(t) if self.is_negative_timer(t) else t.get('timer_seconds'),time_exit=not bool(t.get('hybrid_force_exit')) and any(e.get('orderLinkId') in t.get('timer_exit_links',[]) for e in ex),loss_migration_unconfirmed=bool(t.get('loss_migration_pending')),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
+                        loss_floor=None if self.no_initial_stop(t) or (t.get('timer_only') and not self.is_hybrid(t)) else fmt(cycle_loss_floor(t)),momentum_no_stop=self.no_initial_stop(t),timer_only=bool(t.get('timer_only')),timer_mode=t.get('timer_mode'),hybrid_v112=self.is_hybrid(t),hybrid_v113=self.is_v113(t),hybrid_v114=self.is_v114(t),fixed_v115=self.is_v115(t),fixed_v116=t.get('fixed_v116') is True,fixed_v117=t.get('fixed_v117') is True,fixed_v118=t.get('fixed_v118') is True,fixed_v119=t.get('fixed_v119') is True,fixed_v120=t.get('fixed_v120') is True,fixed_v124=t.get('fixed_v124') is True,grid_v121=t.get('grid_v121') is True,grid_v122=t.get('grid_v122') is True,grid_v123=t.get('grid_v123') is True,grid_fix_v1231=t.get('grid_fix_v1231') is True,grid_hard=t.get('grid_hard',False),impulse_quality=t.get('impulse_quality'),timer_seconds=self.negative_seconds(t) if self.is_negative_timer(t) else t.get('timer_seconds'),time_exit=not bool(t.get('hybrid_force_exit')) and any(e.get('orderLinkId') in t.get('timer_exit_links',[]) for e in ex),loss_migration_unconfirmed=bool(t.get('loss_migration_pending')),ladder_unbounded=bool(t.get('ladder_unbounded')),protective_exit=any(e.get('orderLinkId') in t.get('stop_links',[]) for e in ex))
             manual=any(e.get('orderLinkId') not in t['links'] and e.get('execType') not in LIQUIDATION and e.get('side')!=t['side'] for e in t['executions'].values())
             result['manual_close']=manual
-            hard_stop=(not t.get('timer_only') or self.is_hybrid(t)) and result['protective_exit'] and not result['time_exit'] and (dec(t.get('confirmed_floor'))<=ZERO if self.is_hybrid(t) or self.is_v115(t) else dec(t.get('floor_goal'))<=ZERO) and cash<ZERO
-            result['forced_exit_reason']=t.get('forced_exit_reason')
-            if t.get('forced_exit_reason'):hard_stop=False
+            hard_stop=not self.no_initial_stop(t) and (not t.get('timer_only') or self.is_hybrid(t)) and result['protective_exit'] and not result['time_exit'] and (dec(t.get('confirmed_floor'))<=ZERO if self.is_hybrid(t) or self.is_v115(t) else dec(t.get('floor_goal'))<=ZERO) and cash<ZERO
             result['hard_stop_exit']=hard_stop
             self.s['closed'].append(result)
             self.s['trade'].pop(sym,None);self.save()
@@ -2221,26 +2023,24 @@ class Engine:
             dur=self.duration_text(result['duration'])
             v=t.get('strategy_version',7)
             display_v=self.display_version(t)
-            if t.get('forced_exit_reason'):
-                label='ОБЩИЙ СТОП' if t['forced_exit_reason']=='equity_stop' else 'QUICK EXIT'
-                mark='✅' if cash>=ZERO else '🔻'
-                self.push(f"🔴 {label} · {sym}\n{mark} Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 Market Reduce Only\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='stop')
-            elif result['time_exit']:
+            if result['time_exit']:
                 self.push(f"⏱ TIME STOP · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция по таймеру {str(self.negative_seconds(t))+' сек непрерывного минуса' if self.is_negative_timer(t) else '8 ч'}\n💵 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}",kind='time_exit')
             elif hard_stop:
                 migration_note=' · перенос не подтверждён до закрытия' if t.get('loss_migration_pending') else ''
                 bl_note=''
-                if not self.quick_zero_mode and (t.get('fixed_v124') or self.hybrid_revision==124):
+                if t.get('fixed_v124') or self.hybrid_revision==124:
                     until=self.blacklist_add(sym)
                     hrs=max(1,int((until-time.time())/3600+0.5))
                     bl_note=f'\n🚫 Blacklist {hrs}ч — новые входы по тикеру закрыты'
-                self.push(f"🔴 STOP-LOSS · {sym}\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+bl_note,kind='stop')
+                self.push(f"🛑 STOP-LOSS · {sym}\n━━━━━━━━━━━━━━\n🔻 Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 Расчётный стоп: {fmt(cycle_loss_floor(t))} USDT{migration_note} (факт может отличаться)\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+bl_note,kind='stop')
             elif cash>=ZERO:
                 stage=dec(t.get('confirmed_floor'))
                 final=V10_FINAL_TARGET if v>=10 else (FINAL_TARGET if v>=8 else TARGET)
                 tp_fill=any(e.get('orderLinkId') in t.get('tp_links',[]) for e in exit_exec)
                 how='Ручное закрытие' if manual else (f'Финальный тейк {final:.2f}' if tp_fill and not result['protective_exit'] else (f'Защищённая ступень {stage:+.2f}' if result['protective_exit'] and stage>ZERO else ('Защитный выход: ступень не подтверждена' if result['protective_exit'] else 'Закрытие позиции')))
-                self.push(f"💰 TAKE · {sym} 🍾💵\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+self.take_pnl_footer(),kind='take')
+                self.push(f"💰 TAKE · {sym}\n━━━━━━━━━━━━━━\nЗакрыта позиция\n✅ Чистый PnL: {cash:+.4f} USDT\n{direction} · V{display_v} · {self.mode_label()}\n🎯 {how}\n⏱ {dur}\n💳 Комиссии {fees:.4f} · Funding {funding:+.4f}"+self.take_pnl_footer(),kind='take')
+            elif self.no_initial_stop(t):
+                self.push(f'ℹ️ Закрыта {sym} {direction}: PnL {cash:+.4f} USDT; без фиксированного стопа; manual={manual} protective={result["protective_exit"]}')
             else:
                 self.push(f"ℹ️ Закрыта {sym} {direction}: PnL {cash:+.4f} USDT; не классический стоп {fmt(cycle_loss_floor(t))}; manual={manual} protective={result['protective_exit']} floor={t.get('floor_goal')}")
             return
@@ -2248,7 +2048,7 @@ class Engine:
         t.pop('unresolved_flat_since',None)
         if pos.get('side')!=t['side'] or int(pos.get('positionIdx',0))!=0:
             self.stop(f'{sym}: направление/режим не совпадает с сохранённой сделкой.');return
-        if pos.get('leverage') not in ('','5','5.0',5,'10','10.0',10,None):
+        if pos.get('leverage') not in ('','5','5.0',5,None):
             self.stop(f'{sym}: плечо отличается от ×5, проверьте вручную.')
         if actual != (q if t['side']=='Buy' else -q) or t.get('unmapped_exec'):
             if not t.get('ledger_since'):t['ledger_since']=time.time();self.save()
@@ -2257,8 +2057,6 @@ class Engine:
             else:self.warn('ledger:'+sym,f'{sym}: обычная сверка исполнения и позиции.',60,silent=True)
             return
         t.pop('ledger_since',None)
-        if self.s.get('equity_stop') or t.get('forced_exit_reason'):
-            self.forced_market_exit(t,q,'equity_stop' if self.s.get('equity_stop') else t['forced_exit_reason']);return
         if t.get('fixed_v124'):
             rates=[dec(e.get('execFee'))/(dec(e.get('execQty'))*dec(e.get('execPrice'))) for e in entry_fills if e.get('isMaker') in (False,'false') and dec(e.get('execQty'))>ZERO and dec(e.get('execPrice'))>ZERO and e.get('feeCurrency') in (None,'','USDT')]
             observed=max([dec(t.get('taker','.00055'))]+[x for x in rates if ZERO<x<D('.01')])
@@ -2272,22 +2070,17 @@ class Engine:
             if t.get('is_retry'):self.s['retry_counts']['filled']+=1
             self.save()
             direction='LONG' if t['side']=='Buy' else 'SHORT'
-            mark='➡️'
+            mark='🟢' if t['side']=='Buy' else '🔴'
             v=t.get('strategy_version',7)
             display_v=self.display_version(t)
             retry_label=' · повторный вход' if t.get('is_retry') else ''
-            timer_label=f' · условный Market стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)' if self.is_v115(t) else f' · Time Stop {self.negative_seconds(t)} сек · аварийный −20 (ожидает подтверждения)' if self.is_hybrid(t) else ' · Time Stop 2 мин минуса' if self.is_negative_timer(t) else ' · Time Stop 8 ч' if t.get('timer_only') else ''
+            timer_label=' · MOMENTUM · без фиксированного стопа; ожидание прибыльной ступени' if self.no_initial_stop(t) else f' · условный Market стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)' if self.is_v115(t) else f' · Time Stop {self.negative_seconds(t)} сек · аварийный −20 (ожидает подтверждения)' if self.is_hybrid(t) else ' · Time Stop 2 мин минуса' if self.is_negative_timer(t) else ' · Time Stop 8 ч' if t.get('timer_only') else ''
             if t.get('fade_v124'):
                 sig_dir='LONG' if t.get('signal_side')=='Buy' else 'SHORT'
                 timer_label=f' · FADE против {sig_dir} · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
-            elif t.get('quick_zero_v124'):
-                timer_label=' · MOMENTUM · быстрый выход Market при PnL ≤0 до первой ступени'
-            elif t.get('fixed_v124'):
-                timer_label=f' · MOMENTUM по импульсу · стоп {fmt(cycle_loss_floor(t))} (ожидает подтверждения)'
             if t.get('grid_v121'):
                 sizes,_=grid_policy(t);timer_label=' · сетка $'+'/'.join(fmt(v) for v in sizes)+' · стоп '+fmt(cycle_loss_floor(t))+' после третьего уровня'
-            source_line=(f"Bybit WS · {dec(t.get('signal_percent')):.2f}% за {t.get('signal_window_seconds',0):.1f} сек" if t.get('signal_source')=='bybit' else f"{t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}")
-            self.push(f"{mark} ВХОД · {sym} {direction}\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {source_line}",kind='entry')
+            self.push(f"{mark} ВХОД · {sym} {direction}\n━━━━━━━━━━━━━━\nОткрыта позиция · {self.mode_label()} V{display_v}{retry_label}{timer_label}\n💵 Цена: {pos.get('avgPrice','—')}\n📦 Факт. объём: {q*dec(pos.get('avgPrice')):.2f} USDT · ×5 CROSS\n📍 Сигнал: {t.get('circles',1)} круж. · https://t.me/{SOURCE}/{t['signal_id']}",kind='entry')
         if avg_fills:
             maker_rate=[dec(e['feeRate']) for e in avg_fills if e.get('isMaker') in (True,'true') and e.get('feeRate') not in ('',None)]
             if maker_rate:t['maker']=fmt(max(ZERO,max(maker_rate)))
@@ -2296,25 +2089,8 @@ class Engine:
             if (not self.is_negative_timer(t) or t.get('timer_exit_links')) and self.timer_due(t):
                 self.timer_exit(t,q);return
         cycle_target=V10_FINAL_TARGET if t.get('strategy_version',7)>=10 else (FINAL_TARGET if t.get('strategy_version',7)>=8 else TARGET)
-        quick_unprotected=bool(t.get('quick_zero_v124') and not t.get('v9_stop_confirmed'))
-        try:
-            quote=getattr(self.api,'management_ticker',self.api.ticker)(sym)
-            if quick_unprotected and quote.get('_source')=='WS':
-                newest=max([int(e['execTime']) for e in entry_fills if e.get('execTime')]+[int(t['entered_ms'])])
-                if int(quote.get('_ws_ts',0))<newest:quote=self.api.ticker(sym)
-            bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
-        except Exception:
-            if quick_unprotected:self.forced_market_exit(t,q,'quote_unavailable');return
-            raise
-        if quick_unprotected:
-            if not all(v.is_finite() for v in (bid,ask)) or not 0<bid<=ask:
-                self.forced_market_exit(t,q,'quote_unavailable');return
-            touch=bid if t['side']=='Buy' else ask
-            net=exit_net(q,t['side'],cash,touch,dec(t.get('taker','.00055')))
-            if net<=QUICK_EXIT_NET_FLOOR:
-                t['quick_exit_net']=fmt(net)
-                self.forced_market_exit(t,q,'quick_zero');return
-        if t.get('fixed_v124') and not t.get('timer_exit_links') and not t.get('hybrid_force_exit'):
+        quote=getattr(self.api,'management_ticker',self.api.ticker)(sym);bid=dec(quote.get('bid1Price'));ask=dec(quote.get('ask1Price'))
+        if t.get('fixed_v124') and not self.no_initial_stop(t) and not t.get('timer_exit_links') and not t.get('hybrid_force_exit'):
             self.stall_observe(t,q,cash,quote)
             if t.get('stall_due') and dec(t.get('confirmed_floor'))<=ZERO:
                 LOG.info('STALL_EXIT no_impulse %s net=%s',sym,t.get('stall_net'))
@@ -2377,9 +2153,7 @@ class Engine:
             self.place_tp(t,q,target)
         self.save()
     def tick(self,priority=(),fast_only=False):
-        if not fast_only:
-            self.btc_guard_check()
-            self.equity_guard_check()
+        if not fast_only:self.btc_guard_check()
         if fast_only and (not priority or not self.ready or self.s.get('recovery') or self.timer_boot_pending or self.s.get('v9_migration_pending') or time.monotonic()<getattr(self.api,'blocked_until',0)):return
         serial=self.fault_serial
         try:ok=self.refresh()
@@ -2415,14 +2189,6 @@ class Engine:
                     self.trade_stop(t,reason)
             else:t.pop('risk_unconfirmed_since',None)
         if fast_only:self.save();return
-        latch=self.s.get('equity_stop')
-        if latch and not self.s['trade'] and not latch.get('closed_confirmed'):
-            # Refresh completed above; no owned slots remain. Do not claim
-            # that unrelated exposure on this account was liquidated.
-            latch['closed_confirmed']=True;self.save()
-            if self.last_positions or self.last_orders:
-                self.status_notice('🔴 ОБЩИЙ СТОП: собственные циклы завершены. Остались сторонние позиции/ордера — бот их не трогает. Входы заблокированы.')
-            else:self.status_notice('✅ ОБЩИЙ СТОП: позиции и ордера закрыты и сверены. Входы заблокированы до ручной разблокировки.')
         if self.s.get('v9_migration_pending') and all(t.get('risk_ready') for t in self.s['trade'].values()):
             self.s['v9_migration_pending']=False;self.save()
             self.push('🛡 V10: все сохранённые позиции сверены; стопы подтверждены или позиции закрыты.')
@@ -2441,16 +2207,15 @@ class Engine:
         hours,minutes=divmod(minutes,60);days,hours=divmod(hours,24)
         return f'{days} д {hours} ч {minutes:02d} мин' if days else f'{hours} ч {minutes:02d} мин'
     def status_lines(self):
-        status='разрешены' if self.s['enabled'] and self.ready and self.live_ok and not self.s.get('equity_stop') and not self.s.get('v9_migration_pending') and (not self.auto_retry_all or self.btc_recovery_safe()) else 'остановлены'
+        status='разрешены' if self.s['enabled'] and self.ready and self.live_ok and not self.s.get('v9_migration_pending') else 'остановлены'
         unprotected=[t['symbol'] for t in self.s['trade'].values() if not t.get('risk_ready')]
         lines=[f'Входы: {status} · связь: {"есть" if self.live_ok else "нет"}']
         feed=getattr(self.api,'quote_feed',None)
         if feed is not None:lines.append('Котировки: '+feed.status())
         if self.s.get('v9_migration_pending'):lines.append('Сверка сохранённых позиций: ожидается подтверждение.')
         if unprotected:lines.append('Стоп/сверка не подтверждены: '+', '.join(unprotected))
-        if self.s.get('equity_stop'):lines.append('🔴 Общий STOP equity ≤50: заблокировано до ручной разблокировки.')
         if self.s.get('recovery'):
-            lines.append('Автовосстановление: '+('ожидает безопасной сверки' if self.auto_retry_all else 'ожидает сверки' if self.s['recovery']['auto'] else 'заблокировано; нужна ручная проверка'))
+            lines.append('Автовосстановление: '+('ожидает сверки' if self.s['recovery']['auto'] else 'заблокировано; нужна ручная проверка'))
         if self.last_error:lines.append('⚠️ '+str(self.last_error)[:250])
         if self.s['technical_events']:
             # Prefer the newest warning over routine protection confirmations.
@@ -2510,14 +2275,12 @@ class Engine:
                 f"{scol} Сессия:  {session:+.2f} USDT")
 
     def blacklist_until(self,symbol):
-        if self.quick_zero_mode:return 0.
         bl=self.s.get('blacklist') or {}
         until=bl.get(symbol)
         try:return float(until) if until is not None else 0.
         except (TypeError,ValueError):return 0.
 
     def blacklist_add(self,symbol,seconds=None):
-        if self.quick_zero_mode:return 0.
         seconds=V124_BLACKLIST_SECONDS if seconds is None else seconds
         until=time.time()+float(seconds)
         self.s.setdefault('blacklist',{})[symbol]=until
@@ -2575,11 +2338,6 @@ class Engine:
             return (latest_close-open_15)/open_15*D(100)
         except (IndexError,TypeError,InvalidOperation,ValueError):return None
 
-    def btc_recovery_safe(self):
-        if not self.auto_retry_all:return True
-        age=time.time()-float(self.s.get('btc_guard_ok_at') or 0)
-        return 0<=age<=90 and not (self.s.get('btc_guard') or {}).get('active')
-
     def btc_guard_check(self):
         if self.hybrid_revision!=124:return
         now=time.time()
@@ -2590,16 +2348,10 @@ class Engine:
         except Exception as e:
             LOG.warning('BTC_GUARD check failed: %s',type(e).__name__);self.save();return
         if move is None:self.save();return
-        if self.auto_retry_all:self.s['btc_guard_ok_at']=now
         guard=self.s.get('btc_guard') or {}
         abs_move=abs(move)
         direction='LONG' if move>0 else 'SHORT'
         if abs_move>=BTC_GUARD_MOVE_PCT and not guard.get('active'):
-            if self.auto_retry_all:
-                auto=self.s.get('run_requested') is True
-                self.s['btc_guard']=dict(active=True,since=now,move=fmt(move),direction=direction,auto_paused=auto)
-                if auto:self.fault(f'BTC GUARD: BTCUSDT {move:+.2f}% за 15 минут; ждём успокоения',True)
-                self.save();return
             auto=bool(self.s.get('enabled'))
             self.s['btc_guard']=dict(active=True,since=now,move=fmt(move),direction=direction,auto_paused=auto)
             if auto:
@@ -2617,9 +2369,6 @@ class Engine:
         elif guard.get('active') and abs_move<=BTC_GUARD_CALM_PCT:
             auto=bool(guard.get('auto_paused'))
             self.s['btc_guard']=dict(active=False,since=0,move=fmt(move),direction='',auto_paused=False)
-            if self.auto_retry_all:
-                self.ensure_recovery_requested()
-                self.save();return
             if auto and not self.s.get('recovery'):
                 self.s['enabled']=True
                 self.push(
@@ -2632,7 +2381,8 @@ class Engine:
 
     def position_protection_text(self,t):
         if not t:return 'Стоп: сторонняя позиция'
-        if t.get('quick_zero_v124') and not t.get('v9_stop_confirmed'):return '🛡 Быстрый Market выход по чистому PnL ≤0; биржевой стоп ещё не установлен.'
+        if self.waiting_first_rung(t):return 'Без фиксированного стопа · ожидается первая прибыльная ступень'
+        if self.no_initial_stop(t):return f'🛡 Прибыльная защита: {t.get("confirmed_floor") if t.get("risk_ready") and t.get("v9_stop_confirmed") else "не подтверждена"} USDT · запрос {t.get("floor_goal")} · {t.get("stop_state","нет")}'
         if t.get('grid_v121') and not t.get('grid_hard') and dec(t.get('floor_goal'))<=ZERO:return 'Сетка: без отрицательного стопа до третьего уровня · объём '+fmt(dec(t.get('grid_scale'))*100)+' USDT'
         if self.is_v115(t):
             ready=t.get('risk_ready') and t.get('v9_stop_confirmed')
@@ -2665,7 +2415,7 @@ class Engine:
     def session_unreconciled(self):
         return self.s['unreconciled_closed'][int(self.s.get('stats_session',{}).get('unreconciled_index',0)):]
     def reset_statistics(self):
-        if self.s['enabled'] or self.s.get('recovery') or (self.auto_retry_all and self.s.get('run_requested')):
+        if self.s['enabled'] or self.s.get('recovery'):
             return '⚠️ Сначала нажмите «Пауза»; дождитесь остановки новых входов.'
         # No state deletion. Require all owned intent/ledger processing to
         # finish and a fresh exchange-flat proof before advancing the report boundary.
@@ -2687,12 +2437,12 @@ class Engine:
             skip_reasons=dict(self.s['skip_reasons']),retry_counts=dict(self.s['retry_counts']),
             entry_unfilled=self.s.get('entry_unfilled',0))
         self.save()
-        return f'✅ НОВЫЙ ЭКСПЕРИМЕНТ · {self.mode_label()}\nPnL и график: 0, сделок: 0, сигналы: 0.\nСтартовый equity: {equity:.2f} USDT.\nСтарая история: /stats_archive. Входы на паузе до «Старт».'
+        return f'✅ НОВЫЙ ЭКСПЕРИМЕНТ · DEMO\nPnL и график: 0, сделок: 0, сигналы: 0.\nСтартовый equity: {equity:.2f} USDT.\nСтарая история: /stats_archive. Входы на паузе до «Старт».'
     def command(self,text):
         text=(text or '').strip()
         pending=self.s.get('await_blacklist')
         menu_set=('▶️ Старт','⏸ Пауза','💰 Баланс','📂 Позиции','📊 Статистика','📡 Сигналы',
-                  '🚫 Blacklist','✅ Unblock','/trade','/pause','/balance','/positions','/stats','/signals','/unlock_equity')
+                  '🚫 Blacklist','✅ Unblock','/trade','/pause','/balance','/positions','/stats','/signals')
         if pending in ('add','remove') and text and text not in menu_set:
             self.s['await_blacklist']=None;self.save()
             if pending=='add':
@@ -2708,7 +2458,7 @@ class Engine:
             lines='\n'.join('· '+x for x in bl[:40]) if bl else '· (пусто)'
             return (f'🚫 PERMANENT BLACKLIST\nСейчас:\n{lines}\n\n'
                     f'Пришлите тикер сообщением (MAGMA или MAGMAUSDT).\n'
-                    + ('Временный бан после стопа отключён.' if self.quick_zero_mode else 'Временный бан после стопа (6ч) работает отдельно.'))
+                    f'Временный бан после стопа (6ч) работает отдельно.')
         if text in ('✅ Unblock','/unblacklist'):
             self.s['await_blacklist']='remove';self.save()
             bl=self.s.get('permanent_blacklist') or []
@@ -2718,19 +2468,9 @@ class Engine:
         if text=='/stats_archive':
             n=int(self.s.get('stats_session',{}).get('closed_index',0))
             rows=self.s['closed'][:n]
-            return f'📚 АРХИВ ПРЕЖНИХ ЭКСПЕРИМЕНТОВ · {self.mode_label()}\nЗакрытых сделок: {n}\nЧистый PnL: {sum((dec(x["pnl"]) for x in rows),ZERO):+.4f} USDT\nВ текущий эксперимент не включены.'
-        if text=='/unlock_equity':return self.unlock_equity_stop()
+            return f'📚 АРХИВ ПРЕЖНИХ ЭКСПЕРИМЕНТОВ · DEMO\nЗакрытых сделок: {n}\nЧистый PnL: {sum((dec(x["pnl"]) for x in rows),ZERO):+.4f} USDT\nВ текущий эксперимент не включены.'
         if text in ('▶️ Старт','/trade'):
-            if self.s.get('equity_stop'):return '🔴 Общий STOP equity $50 активен. После пополнения и полной сверки: /unlock_equity, затем Старт.'
-            if self.quick_zero_mode and not self.equity_guard_check(force=True):return '⚠️ Старт заблокирован: equity ≤50 или не подтверждён.'
-            if self.auto_retry_all:
-                self.s['run_requested']=True
-                if self.s.get('enabled') and self.ready and self.live_ok and self.btc_recovery_safe():
-                    self.save();return '▶️ Торговля уже активна. '+self.fixed124_text()
-                self.fault('Запрошен Старт: проверка Bybit, BTC Guard и защиты',True)
-                self.recovery_next=0
-                return '🔄 Старт сохранён. После двух успешных сверок и при спокойном BTC Guard торговля возобновится автоматически.'
-            if not self.live_ok:return '⏳ Сканер Bybit пока не подключён.' if self.signal_source=='bybit' else '⏳ Канал пока не подключён. Дождитесь уведомления.'
+            if not self.live_ok:return '⏳ Канал пока не подключён. Дождитесь уведомления.'
             serial=self.fault_serial
             try:
                 self.boot();self.tick();self.sync_funding(force=True)
@@ -2739,7 +2479,7 @@ class Engine:
             except Exception as e:
                 return f'⚠️ Нельзя запустить: {e}'
             self.resume('Ручной старт')
-            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+(' · Bybit WS ≥0,7% / ≤70с · confirm 2с · 7 слотов · ×10 · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.')
+            if self.hybrid_revision==124:return '▶️ '+self.mode_label()+'/Cross V12.4: новые входы разрешены. ×5 · '+self.fixed124_text()+' · '+self.signal_scope()+' · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==123:return '▶️ DEMO/Cross V12.3.1: новые входы разрешены. ×5 · '+self.grid123_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==122:return '▶️ DEMO/Cross V12.2: новые входы разрешены. ×5 · '+self.grid122_text()+' · 1–3 кружка · повтор ≤3 сек · оборот ≥750 тыс. · WS 100 мс.'
             if self.hybrid_revision==121:return '▶️ DEMO/Cross V12.1: новые входы разрешены. Cross ×5 · 4 слота · 1–3 кружка · повтор ≤3 сек пропускается · оборот ≥750 тыс. · $100/$200/$400 · 3% от входа + ещё 5% от второго лимита · стоп −50 после третьего уровня · лестница 0,3% · наблюдение WS 100 мс, REST по необходимости.'
@@ -2750,9 +2490,6 @@ class Engine:
             if self.hybrid_revision==116:return f'▶️ DEMO/Cross V11.6.1 (поток ≥60%): новые входы разрешены при свежем WS-фильтре. ×5 · 7 слотов (двойных до 2) · {COOLDOWN_MINUTES} мин · оборот ≥750 тыс. · $200 без добора · Market Reduce Only −1,00 без таймстопа · лестница +0,35 без потолка · старые циклы сохранены · один подтверждённый повтор.'
             return f'▶️ DEMO/Cross V11.5: новые входы разрешены. ×5 · 7 общих слотов (двойных до 2) · {COOLDOWN_MINUTES} минут · оборот 24ч ≥750 тыс. USDT · фильтр спреда выключен · $200 без добора · условный Market Reduce Only −2,40 без таймстопа (новые); старые циклы сохранены · ранняя защита +0,35 · лестница без потолка, запас +0,10 · один подтверждённый повтор.'
         if text in ('⏸ Пауза','/pause'):
-            if self.auto_retry_all:
-                self.s['run_requested']=False
-                if self.s.get('btc_guard'):self.s['btc_guard']['auto_paused']=False
             self.s['enabled']=False;self.s['recovery']=None;self.last_error=''
             self.recovery_good=0;self.s['retry_pending'].clear();self.save()
             # Cancel unfilled averages while paused; don't cancel take-profits.
@@ -2767,8 +2504,8 @@ class Engine:
             self.save();return '⏸ Новые входы остановлены вручную. Автовосстановление отключено до «Старт». Тейки и защита открытых позиций продолжают обслуживаться.'
         if text in ('💰 Баланс','/balance'):
             w=self.api.wallet()
-            if self.quick_zero_mode:return f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nEquity: {dec(w.get('account_equity') or w['equity']):.2f} USDT\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · до 7 слотов · быстрый выход Market · общий STOP equity ≤$50.\nФактический остаток не гарантирован.\n{self.status_lines()}"
-            return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · ×10 · стоп −5 · до 7 слотов (риск ≈ −15 USDT).\nCross: общая маржа; стоп не зависит от размера счёта.")
+            if self.hybrid_revision==124 and self.momentum_no_stop:return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or '—'}\nНотионал $100 · до 3 слотов · без фиксированного стопа. Cross: возможна потеря общего баланса.")
+            return (f"💰 {self.mode_label()} BYBIT · CROSS\nUSDT кошелёк: {dec(w['wallet']):.2f}\nUSDT equity: {dec(w['equity']):.2f}\nСвободно: {w['available'] or 'Bybit не предоставил значение'}\nНотионал $100 · стоп −5 · до 3 слотов (риск ≈ −15 USDT).\nCross: общая маржа; стоп не зависит от размера счёта.")
         if text in ('📂 Позиции','/positions'):
             pos=self.api.positions()
             if not pos:return '📂 Открытых позиций нет.\n'+self.status_lines()
@@ -2776,7 +2513,7 @@ class Engine:
             for p in pos:
                 sym=p['symbol'];t=self.s['trade'].get(sym)
                 lines.append(f"{sym} {'LONG' if p['side']=='Buy' else 'SHORT'} | размер {p['size']}\nВход: {p.get('avgPrice')} · PnL биржи {p.get('unrealisedPnl','?')} USDT\nТейк: {('без лимитки (лестница)' if t.get('ladder_unbounded') else t.get('target')) if t else 'сторонняя позиция'}\n{self.position_protection_text(t)}")
-            return '📂 '+self.mode_label()+' позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
+            return '📂 DEMO позиции\n\n'+'\n\n'.join(lines)+'\n\n'+self.status_lines()
         if text in ('📊 Статистика','/stats'):
             cl=self.session_closed();n=len(cl);pnl=sum((dec(x['pnl']) for x in cl),ZERO)
             wins=sum(dec(x['pnl'])>0 for x in cl)
@@ -2834,7 +2571,9 @@ class Engine:
             by_signal+=f'\nV12.2 (оптимизация сетки): {len(v122)} · PnL {sum((dec(x["pnl"]) for x in v122),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v122)}'
             v123=[x for x in cl if x.get('grid_v123') and not x.get('grid_fix_v1231')]
             by_signal+=f'\nV12.3 (сетка $100): {len(v123)} · PnL {sum((dec(x["pnl"]) for x in v123),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v123)}'
-            v124=[x for x in cl if x.get('fixed_v124')]
+            v124=[x for x in cl if x.get('fixed_v124') and not x.get('momentum_no_stop')]
+            mom=[x for x in cl if x.get('momentum_no_stop')]
+            by_signal+=f'\nV12.4-MOM (без фиксированного стопа): {len(mom)} · PnL {sum((dec(x["pnl"]) for x in mom),ZERO):+.4f} USDT'
             by_signal+=f'\nV12.4 (фиксированный стоп): {len(v124)} · PnL {sum((dec(x["pnl"]) for x in v124),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v124)}'
             v1231=[x for x in cl if x.get('grid_fix_v1231')]
             by_signal+=f'\nV12.3.1 (сетка $100): {len(v1231)} · PnL {sum((dec(x["pnl"]) for x in v1231),ZERO):+.4f} USDT · стопов {sum(bool(x.get("hard_stop_exit")) for x in v1231)}'
@@ -2862,9 +2601,8 @@ class Engine:
             elif self.hybrid_revision==116:
                 msg=msg.replace('Фильтр спреда выключен.','WS: поток ≥60%, направление, глубина, откат и спред ≤0,10%.').replace('Market Reduce Only −2,40','Market Reduce Only −1,00')
                 msg+='\n'+(self.impulse_feed.status() if self.impulse_feed else 'WS импульс: недоступен')
-            if self.signal_source=='bybit':
-                msg=msg.replace('@'+SOURCE+' · V12.4','Bybit WS · MOMENTUM V12.4').replace('Вход: 1–3 кружка без ограничения процента импульса или отдельных квот.','Вход: ≥0,7% за ≤70с + confirm 2с + объём≥среднего; 7 слотов · ×10; без Innovation; fee/spread выкл.').replace('WS-фильтр входа выключен, фильтр спреда выключен.','Telegram-канал не используется; фильтр спреда выключен.')
-                if self.source_status:msg+='\n'+self.source_status()
+            if self.one_circle_only:
+                msg=msg.replace('Вход: 1–3 кружка без ограничения процента импульса или отдельных квот.', 'Вход: только 1 кружок, импульс 3–5% включительно. 2–4 кружка пропускаются.')
             msg+='\n'+self.status_lines()
             rc={k:v-baseline.get('retry_counts',{}).get(k,0) for k,v in self.s['retry_counts'].items()}
             msg+=f"\nНе исполнено входов (с V10): {self.s.get('entry_unfilled',0)-baseline.get('entry_unfilled',0)} · повторов {rc['attempts']} · исполнено повторов {rc['filled']}"
@@ -2872,7 +2610,7 @@ class Engine:
             if reasons:msg+='\n\nПричины пропусков за текущий период:\n'+reasons
             if recent:msg+='\n\nПоследние пропуски:\n'+recent
             return msg
-        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+(' · Bybit WS ≥0,7% / ≤70с · 7 слотов · ×10 · оборот ≥750 тыс.' if self.signal_source=='bybit' else ' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.')
+        if self.hybrid_revision==124:return f'🤖 Impulse {self.mode_label()} V12.4 · CROSS\n{self.status_lines()}\n×5 · '+self.fixed124_text()+' · '+self.signal_scope()+' · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==123:return f'🤖 Impulse DEMO V12.3.1 · CROSS\n{self.status_lines()}\n×5 · '+self.grid123_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==122:return f'🤖 Impulse DEMO V12.2 · CROSS\n{self.status_lines()}\n×5 · '+self.grid122_text()+' · 1–3 кружка · оборот ≥750 тыс. · WS 100 мс.'
         if self.hybrid_revision==121:return f"🤖 Impulse DEMO V12.1 · CROSS\n{self.status_lines()}\n×5 · 4 общих слота · 1–3 кружка · повтор ≤3 сек пропускается · $100/$200/$400 · оборот ≥750 тыс. · стоп −50 после третьего уровня · лестница 0,3% без потолка · WS наблюдение 100 мс · старые циклы сохранены"
