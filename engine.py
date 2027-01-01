@@ -2440,6 +2440,18 @@ class Engine:
         return f'✅ НОВЫЙ ЭКСПЕРИМЕНТ · DEMO\nPnL и график: 0, сделок: 0, сигналы: 0.\nСтартовый equity: {equity:.2f} USDT.\nСтарая история: /stats_archive. Входы на паузе до «Старт».'
     def command(self,text):
         text=(text or '').strip()
+        # Explicit one-shot admin command: clear both persisted lists, not
+        # positions, statistics, cooldown, manual pause or risk safeguards.
+        # Handle before pending ticker input so the command cannot become a ticker.
+        if text=='/clear_blacklist':
+            permanent=len(self.s.get('permanent_blacklist') or [])
+            temporary=len(self.s.get('blacklist') or {})
+            self.s['permanent_blacklist']=[]
+            self.s['blacklist']={}
+            self.s['await_blacklist']=None
+            self.save()
+            LOG.info('BLACKLIST_CLEAR permanent=%s temporary=%s',permanent,temporary)
+            return f'✅ Blacklist полностью очищен.\nПостоянных записей удалено: {permanent}\nВременных записей удалено: {temporary}\nОбе таблицы пусты. Позиции, статистика и текущая пауза не изменены.'
         pending=self.s.get('await_blacklist')
         menu_set=('▶️ Старт','⏸ Пауза','💰 Баланс','📂 Позиции','📊 Статистика','📡 Сигналы',
                   '🚫 Blacklist','✅ Unblock','/trade','/pause','/balance','/positions','/stats','/signals')
